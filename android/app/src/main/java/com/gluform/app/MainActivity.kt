@@ -61,6 +61,7 @@ class MainActivity : ComponentActivity(), FileOps {
         val candidates = store.recoveryCandidates(prefs.getString("autosave", null))
         Diagnostics.event("autosave.recovery.candidates", "count=" + candidates.size + " sizes=" + candidates.map { it.length() })
         if (candidates.isEmpty()) return
+        val recoveryGateGeneration = manualOpenGate.currentGeneration()
         val recovery = AutosaveRecoverySequence(
             candidates = candidates,
             open = { file, finished ->
@@ -71,16 +72,27 @@ class MainActivity : ComponentActivity(), FileOps {
                     finished(r != null)
                 }
             },
-            onRecovered = { file ->
+            onRecovered = recovered@{ file ->
+                // A native success can be accepted just before Manual Open cancels recovery.
+                // Never publish its stale URI, camera fit, or recovery pointer afterward.
+                if (manualOpenGate.currentGeneration() != recoveryGateGeneration) return@recovered
                 Diagnostics.event("autosave.recovery.succeeded", "fileBytes=" + file.length())
                 autosaveRecovery = null
                 Cad.fit()
-                saveUri = prefs.getString("saveUri", null)?.let(Uri::parse)
-                // A successful native reopen, not merely nonzero bytes, selects the backup.
-                if (prefs.getString("autosave", null) != file.absolutePath &&
-                    !prefs.edit().putString("autosave", file.absolutePath).commit()
-                ) {
-                    Cad.message = "Previous design recovered, but its recovery pointer was not saved"
+                // Camera fitting may dispatch work; a newer manual open must win before
+                // restoring the previous URI or publishing the recovered snapshot.
+                if (manualOpenGate.currentGeneration() != recoveryGateGeneration) return@recovered
+                // The generation check and preference commit must be one short critical
+                // section. A newer manual Open cannot interleave between them.
+                // Keep Cad.fit() and all native calls outside the gate monitor.
+                manualOpenGate.publishIfCurrent(recoveryGateGeneration) {
+                    saveUri = prefs.getString("saveUri", null)?.let(Uri::parse)
+                    // A successful native reopen, not merely nonzero bytes, selects the backup.
+                    if (prefs.getString("autosave", null) != file.absolutePath &&
+                        !prefs.edit().putString("autosave", file.absolutePath).commit()
+                    ) {
+                        Cad.message = "Previous design recovered, but its recovery pointer was not saved"
+                    }
                 }
             },
             onUnavailable = {
@@ -88,8 +100,9 @@ class MainActivity : ComponentActivity(), FileOps {
                 autosaveRecovery = null
                 // All native recovery opens failed: the engine document state is unknown.
                 // Do not overwrite preserved snapshots when the activity backgrounds.
-                manualOpenGate.begin()
-                Cad.message = "Autosave recovery failed; original snapshots were preserved"
+                if (manualOpenGate.inhibitIfGenerationUnchanged(recoveryGateGeneration)) {
+                    Cad.message = "Autosave recovery failed; original snapshots were preserved"
+                }
             }
         )
         autosaveRecovery = recovery
@@ -115,15 +128,26 @@ class MainActivity : ComponentActivity(), FileOps {
             Cad.message = "Autosave unavailable: ${it.message ?: "cannot prepare file"}"
             return
         }
+        val openGeneration = manualOpenGate.currentGeneration()
         val request = autosaveGeneration.next()
         Diagnostics.event("autosave.stage", "generation=" + request + " previousPresent=" + (candidate.previous?.isFile == true))
         Cad.exec("file.save_as", JSONObject().put("path", candidate.target.absolutePath).put("overwrite", true), quiet = true) { result ->
             Diagnostics.event("autosave.callback", "generation=" + request + " success=" + (result != null) + " size=" + candidate.target.length() + " isLatest=" + autosaveGeneration.isLatest(request))
-            if (!autosaveGeneration.isLatest(request)) {
-                candidate.target.delete() // superseded by a more recent snapshot
+            // Serialize the final generation checks and recovery-pointer commit with manual
+            // Open admission. A new Open must never slip between validation and publication.
+            var saved = false
+            var eligible = false
+            manualOpenGate.publishIfCurrent(openGeneration) {
+                eligible = manualOpenGate.mayAutosave() && autosaveGeneration.isLatest(request)
+                if (eligible) {
+                    saved = runCatching { store.finish(candidate, result != null) }.getOrDefault(false)
+                }
+            }
+            if (!eligible) {
+                // A superseded candidate is never allowed to replace the recovery pointer.
+                candidate.target.delete()
                 return@exec
             }
-            val saved = runCatching { store.finish(candidate, result != null) }.getOrDefault(false)
             if (!saved) Cad.message = "Autosave failed; your previous recovery snapshot was preserved"
         }
     }
@@ -162,6 +186,9 @@ class MainActivity : ComponentActivity(), FileOps {
                         if (!manualOpenGate.succeeded(openRequest!!)) return@exec
                     }
                     Cad.fit()
+                    // Fitting can admit a newer manual open. Do not let an older
+                    // successful callback mark that newer document saved or restore its URI.
+                    if (!insert && manualOpenGate.currentGeneration() != openRequest!!) return@exec
                     if (!insert) {
                         Cad.markSaved()
                         saveUri = if (ext == "sc" || ext == "solidcraft") u.also { runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } } else null

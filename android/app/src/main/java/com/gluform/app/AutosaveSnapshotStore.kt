@@ -52,14 +52,13 @@ internal class AutosaveSnapshotStore(
             candidate.target.delete()
             return false
         }
-        // A preference backend can throw on storage failure. Preserve the previous
-        // committed recovery pointer and clean up this uncommitted candidate.
+        // The preference backend can report failure (or throw) after persisting the
+        // pointer. Never delete a completed candidate in that ambiguous state:
+        // doing so could leave a durable pointer referencing a missing snapshot.
+        // Recovery enumeration can still discover this retained candidate.
         val committed = runCatching { setCommittedPath(candidate.target.absolutePath) }
             .getOrDefault(false)
-        if (!committed) {
-            candidate.target.delete()
-            return false
-        }
+        if (!committed) return false
         // Do not prune the previous snapshot here. A successful native callback and nonzero
         // length do not prove the replacement can be parsed or recovered after process death.
         // Retention cleanup needs a separately verified document reader and a bounded policy.
@@ -88,33 +87,50 @@ internal class AutosaveRecoverySequence(
     fun isActive(): Boolean = active
     private var started = false
 
-    @Synchronized fun start() {
-        check(!started) { "Recovery can be started only once" }
-        started = true
+    fun start() {
+        synchronized(this) {
+            check(!started) { "Recovery can be started only once" }
+            started = true
+        }
+        // Native submission may block; do not hold the recovery monitor while calling it.
+        // Manual Open must be able to cancel recovery independently of that adapter.
         attemptNext()
     }
 
     @Synchronized fun cancel() { active = false }
 
     private fun attemptNext() {
-        if (!active) return
-        val file = candidates.getOrNull(index++) ?: run {
-            active = false
+        // Claim the next candidate (or terminal exhaustion) atomically with cancel().
+        // Never hold this monitor across native submission or external callbacks.
+        val selection = synchronized(this) {
+            if (!active) return
+            val next = candidates.getOrNull(index)
+            if (next == null) {
+                active = false
+            } else {
+                index++
+            }
+            next
+        }
+        if (selection == null) {
             onUnavailable()
             return
         }
+        val file = selection
         var completed = false
         val finish: (Boolean) -> Unit = { success ->
             // Ignore duplicated or late completions after cancellation/user document open.
             val accepted = synchronized(this) {
                 if (!active || completed) false else {
                     completed = true
+                    // Success owns terminal recovery before external publication.
+                    // Cancellation after acceptance cannot leave recovery active.
+                    if (success) active = false
                     true
                 }
             }
             if (accepted) {
                 if (success) {
-                    active = false
                     onRecovered(file)
                 } else attemptNext()
             }
@@ -156,6 +172,27 @@ internal class ManualOpenAutosaveGate {
     // Read generation and pending state atomically with begin()/succeeded().
     // Separate volatile reads could otherwise observe a mixed request transition.
     @Synchronized fun isPending(request: Long): Boolean = request == generation && awaitingSuccess
+
+    /** Ignore recovery exhaustion that was superseded by a newer manual document open. */
+    @Synchronized fun inhibitIfGenerationUnchanged(expected: Long): Boolean {
+        if (generation != expected) return false
+        safe = false
+        awaitingSuccess = true
+        generation++
+        return true
+    }
+
+    @Synchronized fun currentGeneration(): Long = generation
+
+    /**
+     * Serialize a short preference publication with begin(). Do not call JNI or camera fitting
+     * inside this block: those operations can reenter the engine or block indefinitely.
+     */
+    @Synchronized fun publishIfCurrent(expected: Long, publish: () -> Unit): Boolean {
+        if (generation != expected) return false
+        publish()
+        return true
+    }
 
     fun mayAutosave(): Boolean = safe
 }

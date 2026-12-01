@@ -98,7 +98,25 @@ class AutosaveSnapshotStoreTest {
         assertFalse(store.finish(candidate, nativeSaveSucceeded = true))
         assertTrue(prior.exists())
         assertEquals("known-good", prior.readText())
-        assertFalse(candidate.target.exists())
+        assertTrue("ambiguous commit failure must retain candidate", candidate.target.exists())
+    }
+
+    @Test fun preferenceWritesPointerThenThrowsCannotLeaveDanglingRecoveryPath() {
+        val dir = tmp.newFolder("ambiguous-commit")
+        val previous = File(dir, "autosave-previous.sc").apply { writeText("known-good") }
+        var durablePointer = previous.absolutePath
+        val store = AutosaveSnapshotStore(dir) { path ->
+            durablePointer = path // Simulate persistence before an exception is reported.
+            throw IllegalStateException("backend threw after writing pointer")
+        }
+        val candidate = store.stage(previous.absolutePath)
+        candidate.target.writeText("new snapshot")
+
+        assertFalse(store.finish(candidate, nativeSaveSucceeded = true))
+        assertEquals(candidate.target.absolutePath, durablePointer)
+        assertTrue("committed pointer must not dangle", candidate.target.exists())
+        assertEquals("known-good", previous.readText())
+        assertEquals(candidate.target, store.recoveryCandidates(durablePointer).first())
     }
 
     @Test fun onlySnapshotsInsideAutosaveDirectoryAreEverPruned() {
@@ -564,8 +582,8 @@ class AutosaveSnapshotStoreTest {
         assertFalse(store.finish(candidate, nativeSaveSucceeded = true))
         assertEquals(prior.absolutePath, committedPath)
         assertEquals("known-good", prior.readText())
-        assertFalse(candidate.target.exists())
-        assertEquals(listOf(prior), store.recoveryCandidates(committedPath))
+        assertTrue(candidate.target.exists())
+        assertTrue(store.recoveryCandidates(committedPath).contains(prior))
     }
     @Test fun preferredRecoveryPointerCannotOpenUnmanagedFileInsideSnapshotDirectory() {
         val dir = tmp.newFolder("unmanaged-preference")
@@ -844,6 +862,503 @@ class AutosaveSnapshotStoreTest {
             go.countDown()
             pool.shutdownNow()
         }
+    }
+
+
+    @Test fun racingSuccessAndFailureForSameRecoveryAttemptPublishOnlyOneOutcome() {
+        val first = File("autosave-racing-first.sc")
+        val backup = File("autosave-racing-backup.sc")
+        val callbacks = java.util.concurrent.CopyOnWriteArrayList<(Boolean) -> Unit>()
+        val opened = java.util.concurrent.CopyOnWriteArrayList<File>()
+        val recovered = java.util.concurrent.CopyOnWriteArrayList<File>()
+        val unavailable = java.util.concurrent.atomic.AtomicInteger()
+        val sequence = AutosaveRecoverySequence(
+            listOf(first, backup),
+            open = { file, completion ->
+                opened.add(file)
+                callbacks.add(completion)
+            },
+            onRecovered = { recovered.add(it) },
+            onUnavailable = { unavailable.incrementAndGet() }
+        )
+        sequence.start()
+        val firstCompletion = callbacks.single()
+        val ready = java.util.concurrent.CountDownLatch(2)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val jobs = listOf(true, false).map { success ->
+                pool.submit {
+                    ready.countDown()
+                    check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    firstCompletion(success)
+                }
+            }
+            assertTrue(ready.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            release.countDown()
+            jobs.forEach { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+            assertEquals(0, unavailable.get())
+            if (recovered.isNotEmpty()) {
+                assertEquals(listOf(first), recovered.toList())
+                assertEquals(listOf(first), opened.toList())
+            } else {
+                assertEquals(listOf(first, backup), opened.toList())
+                assertEquals(2, callbacks.size)
+                callbacks.last()(true)
+                assertEquals(listOf(backup), recovered.toList())
+            }
+            assertFalse(sequence.isActive())
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun cancellationBeforeRecoveryStartNeverSubmitsNativeOpen() {
+        val nativeOpens = java.util.concurrent.atomic.AtomicInteger()
+        val recovered = java.util.concurrent.atomic.AtomicInteger()
+        val unavailable = java.util.concurrent.atomic.AtomicInteger()
+        val recovery = AutosaveRecoverySequence(
+            listOf(File("autosave-cancelled-before-start.sc")),
+            open = { _, _ -> nativeOpens.incrementAndGet() },
+            onRecovered = { recovered.incrementAndGet() },
+            onUnavailable = { unavailable.incrementAndGet() }
+        )
+        // A manual document open can supersede a scheduled cold-start recovery
+        // before its lifecycle start callback has executed.
+        recovery.cancel()
+        recovery.start()
+        assertEquals(0, nativeOpens.get())
+        assertEquals(0, recovered.get())
+        assertEquals(0, unavailable.get())
+        assertFalse(recovery.isActive())
+    }
+
+    @Test fun nativeSuccessThenSubmissionThrowDoesNotOpenFallback() {
+        val first = File("autosave-success.sc")
+        val backup = File("autosave-backup.sc")
+        val attempted = mutableListOf<File>()
+        val recovered = mutableListOf<File>()
+        var unavailable = 0
+        val sequence = AutosaveRecoverySequence(
+            listOf(first, backup),
+            open = { file, done ->
+                attempted.add(file)
+                done(true)
+                // A native adapter can throw after a synchronous success callback.
+                // Its submission exception must not turn accepted success into fallback.
+                throw IllegalStateException("post-completion submission failure")
+            },
+            onRecovered = { recovered.add(it) },
+            onUnavailable = { unavailable++ }
+        )
+        sequence.start()
+        assertEquals(listOf(first), attempted)
+        assertEquals(listOf(first), recovered)
+        assertEquals(0, unavailable)
+        assertFalse(sequence.isActive())
+    }
+
+    @Test fun recoveredCallbackThrowCannotRetryNativeOpenOrReportUnavailable() {
+        val first = File("autosave-first.sc")
+        val backup = File("autosave-backup.sc")
+        val attempted = mutableListOf<File>()
+        var unavailable = 0
+        val sequence = AutosaveRecoverySequence(
+            listOf(first, backup),
+            open = { file, done ->
+                attempted.add(file)
+                done(true)
+            },
+            onRecovered = { throw IllegalStateException("UI callback failed after native success") },
+            onUnavailable = { unavailable++ }
+        )
+        // Native submission wraps the callback; an exception from the consumer must
+        // not be interpreted as a failed native open and attempt another document.
+        try {
+            sequence.start()
+        } catch (_: IllegalStateException) {
+            // A synchronous callback is allowed to propagate to the caller.
+        }
+        assertEquals(listOf(first), attempted)
+        assertEquals(0, unavailable)
+        assertFalse(sequence.isActive())
+    }
+
+
+    @Test fun throwingPreferenceCommitPreservesLastValidRecoveryPointer() {
+        val dir = tmp.newFolder("throwing-preference-commit")
+        val previous = File(dir, "autosave-previous.sc").apply { writeText("last valid design") }
+        val candidateStore = AutosaveSnapshotStore(dir) {
+            throw IllegalStateException("preference storage unavailable")
+        }
+        val candidate = candidateStore.stage(previous.absolutePath)
+        candidate.target.writeText("new uncommitted design")
+
+        assertFalse(candidateStore.finish(candidate, nativeSaveSucceeded = true))
+        assertTrue("Ambiguous preference commit must retain the completed candidate", candidate.target.exists())
+        assertEquals("last valid design", previous.readText())
+        assertEquals(listOf(previous, candidate.target), candidateStore.recoveryCandidates(previous.absolutePath))
+    }
+
+    @Test fun acceptedRecoverySuccessIsTerminalBeforeConsumerCallback() {
+        val first = File("autosave-terminal.sc")
+        var completion: ((Boolean) -> Unit)? = null
+        lateinit var sequence: AutosaveRecoverySequence
+        var publications = 0
+        sequence = AutosaveRecoverySequence(
+            listOf(first),
+            open = { _, done -> completion = done },
+            onRecovered = {
+                assertFalse("Recovery must be inactive before external publication", sequence.isActive())
+                sequence.cancel() // Reentrant user action cannot reopen a completed recovery.
+                publications++
+            },
+            onUnavailable = { fail("Accepted recovery must not report exhaustion") }
+        )
+        sequence.start()
+        completion!!(true)
+        completion!!(true)
+        assertEquals(1, publications)
+        assertFalse(sequence.isActive())
+    }
+
+    @Test fun cancelledRecoverySubmissionExceptionCannotScheduleFallback() {
+        val first = File("autosave-cancelled-submission.sc")
+        val backup = File("autosave-backup.sc")
+        val attempts = mutableListOf<File>()
+        var recovered = 0
+        var unavailable = 0
+        lateinit var sequence: AutosaveRecoverySequence
+        sequence = AutosaveRecoverySequence(
+            listOf(first, backup),
+            open = { file, _ ->
+                attempts.add(file)
+                sequence.cancel() // Explicit manual Open supersedes the native submission.
+                throw IllegalStateException("native submission failed after cancellation")
+            },
+            onRecovered = { recovered++ },
+            onUnavailable = { unavailable++ }
+        )
+        sequence.start()
+        assertEquals(listOf(first), attempts)
+        assertEquals(0, recovered)
+        assertEquals(0, unavailable)
+        assertFalse(sequence.isActive())
+    }
+
+
+    @Test fun manualCancellationDoesNotWaitForBlockedNativeRecoverySubmission() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val sequence = AutosaveRecoverySequence(
+            listOf(File("autosave-blocked-native.sc")),
+            open = { _, done ->
+                entered.countDown()
+                check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                done(true)
+            },
+            onRecovered = { fail("Cancelled recovery cannot publish a stale document") },
+            onUnavailable = { fail("Cancelled recovery cannot report exhaustion") }
+        )
+        try {
+            val start = executor.submit { sequence.start() }
+            assertTrue("Native submission never started", entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // cancel() must not be serialized behind a blocking native adapter.
+            // Run cancellation on the test thread; release the adapter from a separate
+            // timed helper so a regression cannot hang the entire JVM indefinitely.
+            val unblock = java.util.concurrent.Executors.newSingleThreadScheduledExecutor()
+            try {
+                unblock.schedule({ release.countDown() }, 2, java.util.concurrent.TimeUnit.SECONDS)
+                val before = System.nanoTime()
+                sequence.cancel()
+                val elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - before)
+                assertTrue("Cancellation blocked on native submission: ${elapsedMs}ms", elapsedMs < 1500)
+                release.countDown()
+                start.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                assertFalse(sequence.isActive())
+            } finally {
+                unblock.shutdownNow()
+            }
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun cancelledFallbackSubmissionCannotPublishLateNativeSuccess() {
+        val first = File("autosave-rejected-first.sc")
+        val fallback = File("autosave-cancelled-fallback.sc")
+        val enteredFallback = java.util.concurrent.CountDownLatch(1)
+        val releaseFallback = java.util.concurrent.CountDownLatch(1)
+        val opened = java.util.concurrent.CopyOnWriteArrayList<File>()
+        val recovered = java.util.concurrent.CopyOnWriteArrayList<File>()
+        val unavailable = java.util.concurrent.atomic.AtomicInteger()
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val sequence = AutosaveRecoverySequence(
+            listOf(first, fallback),
+            open = { file, done ->
+                opened.add(file)
+                if (file == first) {
+                    done(false)
+                } else {
+                    enteredFallback.countDown()
+                    check(releaseFallback.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    done(true)
+                }
+            },
+            onRecovered = { recovered.add(it) },
+            onUnavailable = { unavailable.incrementAndGet() }
+        )
+        try {
+            val running = worker.submit { sequence.start() }
+            assertTrue(enteredFallback.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            sequence.cancel()
+            releaseFallback.countDown()
+            running.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(listOf(first, fallback), opened.toList())
+            assertTrue("Late fallback success must not publish after manual Open", recovered.isEmpty())
+            assertEquals(0, unavailable.get())
+            assertFalse(sequence.isActive())
+        } finally {
+            releaseFallback.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun concurrentCancellationAfterAcceptedRecoverySuccessDoesNotReopenFallback() {
+        // A successful native completion owns terminal recovery before calling the consumer.
+        // A simultaneous manual-open cancellation must not resurrect fallback or duplicate
+        // publication, even while the first consumer callback is still running.
+        val first = File("autosave-accepted-first.sc")
+        val fallback = File("autosave-accepted-fallback.sc")
+        val completions = mutableListOf<(Boolean) -> Unit>()
+        val opened = mutableListOf<File>()
+        val published = java.util.concurrent.atomic.AtomicInteger()
+        val enteredPublication = java.util.concurrent.CountDownLatch(1)
+        val releasePublication = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val sequence = AutosaveRecoverySequence(
+            listOf(first, fallback),
+            open = { file, done ->
+                opened.add(file)
+                completions.add(done)
+            },
+            onRecovered = {
+                assertEquals(first, it)
+                enteredPublication.countDown()
+                check(releasePublication.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                published.incrementAndGet()
+            },
+            onUnavailable = { fail("Accepted success cannot become exhaustion") }
+        )
+        try {
+            sequence.start()
+            val completion = completions.single()
+            val publishing = pool.submit { completion(true) }
+            assertTrue("Success was not accepted", enteredPublication.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse("Accepted recovery must already be terminal", sequence.isActive())
+            sequence.cancel() // Concurrent manual-open cancellation during publication.
+            completion(false) // Duplicate contradictory completion must not open fallback.
+            completion(true)
+            releasePublication.countDown()
+            publishing.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(listOf(first), opened)
+            assertEquals(1, published.get())
+            assertFalse(sequence.isActive())
+        } finally {
+            releasePublication.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+
+    @Test fun concurrentSupersessionCannotLeaveAutosaveEnabled() {
+        // A native success and a newer user Open can race on different threads.
+        // Regardless of which acquires the gate monitor first, the newer Open
+        // must leave autosave inhibited until its own successful completion.
+        repeat(100) {
+            val gate = ManualOpenAutosaveGate()
+            val oldRequest = gate.begin()
+            val start = java.util.concurrent.CountDownLatch(1)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+            try {
+                val oldCompletion = pool.submit<Boolean> {
+                    check(start.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    gate.succeeded(oldRequest)
+                }
+                val newOpen = pool.submit<Long> {
+                    check(start.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    gate.begin()
+                }
+                start.countDown()
+                val acceptedOld = oldCompletion.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                val newRequest = newOpen.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                assertTrue(newRequest > oldRequest)
+                assertFalse("Newer Open must inhibit autosave after concurrent old success", gate.mayAutosave())
+                assertFalse(gate.succeeded(oldRequest))
+                assertTrue(gate.isPending(newRequest))
+                assertTrue(gate.succeeded(newRequest))
+                assertTrue(gate.mayAutosave())
+                // Both orders are legal: the old success may have won before begin().
+                if (acceptedOld) assertFalse(gate.succeeded(oldRequest))
+            } finally {
+                start.countDown()
+                pool.shutdownNow()
+            }
+        }
+    }
+
+
+    @Test fun acceptedRecoveryCannotCommitPointerAfterManualOpenSupersedesPublication() {
+        // Native success may be accepted before a newer user Open, while the consumer
+        // callback has not yet checked its generation. This is not a JNI integration test.
+        val gate = ManualOpenAutosaveGate()
+        val recoveryGeneration = gate.currentGeneration()
+        val enteredPublication = java.util.concurrent.CountDownLatch(1)
+        val releasePublication = java.util.concurrent.CountDownLatch(1)
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val published = java.util.concurrent.atomic.AtomicInteger()
+        val candidate = File("autosave-accepted-before-manual-open.sc")
+        var completion: ((Boolean) -> Unit)? = null
+        val recovery = AutosaveRecoverySequence(
+            listOf(candidate),
+            open = { _, done -> completion = done },
+            onRecovered = {
+                enteredPublication.countDown()
+                check(releasePublication.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                // Mirrors MainActivity's guard before camera/URI/pointer publication.
+                if (gate.currentGeneration() == recoveryGeneration) published.incrementAndGet()
+            },
+            onUnavailable = { fail("Accepted native success cannot become exhaustion") }
+        )
+        try {
+            recovery.start()
+            val completing = worker.submit { completion!!(true) }
+            assertTrue(enteredPublication.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(recovery.isActive())
+            val manualRequest = gate.begin()
+            recovery.cancel()
+            releasePublication.countDown()
+            completing.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals("Stale recovery must not publish a pointer", 0, published.get())
+            assertFalse("Manual Open must inhibit autosave", gate.mayAutosave())
+            assertTrue(gate.isPending(manualRequest))
+        } finally {
+            releasePublication.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+
+    @Test fun recoveryPointerPublicationCannotInterleaveWithNewManualOpen() {
+        val gate = ManualOpenAutosaveGate()
+        val recoveryGeneration = gate.currentGeneration()
+        val enteredCommit = java.util.concurrent.CountDownLatch(1)
+        val releaseCommit = java.util.concurrent.CountDownLatch(1)
+        val openAttempted = java.util.concurrent.CountDownLatch(1)
+        val worker = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val published = java.util.concurrent.atomic.AtomicInteger()
+        try {
+            val publishing = worker.submit<Boolean> {
+                gate.publishIfCurrent(recoveryGeneration) {
+                    enteredCommit.countDown()
+                    check(releaseCommit.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    published.incrementAndGet()
+                }
+            }
+            assertTrue(enteredCommit.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val newerOpen = worker.submit<Long> {
+                openAttempted.countDown()
+                gate.begin()
+            }
+            assertTrue(openAttempted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // Manual Open must wait for an already-admitted preference commit.
+            releaseCommit.countDown()
+            assertTrue(publishing.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            val newerGeneration = newerOpen.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(1, published.get())
+            assertFalse(gate.mayAutosave())
+            assertFalse("Old recovery must never publish after newer Open", gate.publishIfCurrent(recoveryGeneration) {
+                published.incrementAndGet()
+            })
+            assertEquals(1, published.get())
+            assertTrue(gate.isPending(newerGeneration))
+        } finally {
+            releaseCommit.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun failedRecoveryPreferencePublicationReleasesGateForNewManualOpen() {
+        // A preference commit may throw (for example, storage failure). The gate
+        // must not strand the UI or authorize autosave of the failed recovery.
+        val gate = ManualOpenAutosaveGate()
+        val recoveryGeneration = gate.currentGeneration()
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            try {
+                gate.publishIfCurrent(recoveryGeneration) {
+                    throw IllegalStateException("simulated preference commit failure")
+                }
+                fail("Preference failure must propagate to the recovery handler")
+            } catch (expected: IllegalStateException) {
+                assertEquals("simulated preference commit failure", expected.message)
+            }
+            val request = worker.submit<Long> { gate.begin() }
+                .get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertFalse("New manual Open must inhibit autosave", gate.mayAutosave())
+            assertTrue(gate.isPending(request))
+            assertFalse("Failed recovery cannot publish after newer Open",
+                gate.publishIfCurrent(recoveryGeneration) { fail("stale commit executed") })
+            assertTrue(gate.succeeded(request))
+            assertTrue(gate.mayAutosave())
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun exhaustedRecoveryCannotInhibitAutosaveAfterNewerManualOpenSucceeds() {
+        val gate = ManualOpenAutosaveGate()
+        val recoveryGeneration = gate.currentGeneration()
+        val request = gate.begin()
+        assertTrue(gate.succeeded(request))
+        assertTrue(gate.mayAutosave())
+        assertFalse(gate.inhibitIfGenerationUnchanged(recoveryGeneration))
+        assertTrue("Stale recovery exhaustion must not disable the newer document", gate.mayAutosave())
+    }
+
+    @Test fun lateSuccessAfterSubmissionExceptionCannotReplaceFallbackRecovery() {
+        val first = File("autosave-submission-throws.sc")
+        val fallback = File("autosave-fallback.sc")
+        var staleCompletion: ((Boolean) -> Unit)? = null
+        val attempts = mutableListOf<File>()
+        val recovered = mutableListOf<File>()
+        var unavailable = 0
+        AutosaveRecoverySequence(
+            listOf(first, fallback),
+            open = { file, done ->
+                attempts.add(file)
+                if (file == first) {
+                    staleCompletion = done
+                    throw IllegalStateException("native adapter failed after queuing callback")
+                }
+                done(true)
+            },
+            onRecovered = { recovered.add(it) },
+            onUnavailable = { unavailable++ }
+        ).start()
+
+        assertEquals(listOf(first, fallback), attempts)
+        assertEquals(listOf(fallback), recovered)
+        // A delayed success from the failed submission must never publish the
+        // superseded document or change the already accepted fallback.
+        staleCompletion!!.invoke(true)
+        staleCompletion!!.invoke(false)
+        assertEquals(listOf(first, fallback), attempts)
+        assertEquals(listOf(fallback), recovered)
+        assertEquals(0, unavailable)
     }
 
 }
