@@ -70,9 +70,23 @@ jobs:
           cp target/aarch64-linux-android/release/libcadbridge.so ../android/app/src/main/jniLibs/arm64-v8a/
           test -s ../android/app/src/main/jniLibs/arm64-v8a/libcadbridge.so
 
+      - name: Generate real bridge scene fixture on host
+        working-directory: rust
+        run: |
+          cat > "$RUNNER_TEMP/gluform-scene-script.json" <<EOF
+          [
+            {"command":"solid.box","params":{"length":60,"width":30,"height":10}},
+            {"command":"sketch.create","params":{"plane":"XY"}},
+            {"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[20,10]}},
+            {"command":"@scenefile","path":"$RUNNER_TEMP/gluform-scene.bin"}
+          ]
+          EOF
+          cargo run --release --bin cadhost -j 1 -- run "$RUNNER_TEMP/gluform-scene-script.json"
+          test -s "$RUNNER_TEMP/gluform-scene.bin"
+
       - name: Run complete Android JVM regression suite
         working-directory: android
-        run: gradle --no-daemon :app:testDebugUnitTest
+        run: GLUFORM_SCENE="$RUNNER_TEMP/gluform-scene.bin" gradle --no-daemon :app:testDebugUnitTest
 
       - name: Assemble debug-signed GLUform APK
         working-directory: android
