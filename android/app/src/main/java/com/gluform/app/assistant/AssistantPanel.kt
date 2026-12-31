@@ -53,7 +53,7 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
     val list = rememberLazyListState()
     val plan = a.pending
     val service = a.provider
-    val enabled = !a.working && plan == null && !a.settingsBusy
+    val enabled = !a.working && !a.paused && plan == null && !a.settingsBusy
     Surface(modifier, tonalElevation = 3.dp) {
         Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -90,13 +90,24 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                 item {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (plan != null) {
-                            Text("Review changes", fontWeight = FontWeight.Bold)
+                            Text("Review ${plan.descriptions.size} edits · ${plan.stageEnds.size} stages",
+                                fontWeight = FontWeight.Bold)
                             Text(plan.effect, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                            plan.descriptions.forEachIndexed { i, s -> Text("${i + 1}. $s", fontSize = 14.sp) }
+                            var details by remember(plan) { mutableStateOf(plan.descriptions.size <= 6) }
+                            if (plan.descriptions.size > 6) TextButton(onClick = { details = !details }) {
+                                Text(if (details) "Hide steps" else "Show all steps and dimensions")
+                            }
+                            if (details) plan.descriptions.forEachIndexed { i, s ->
+                                if (plan.stageEnds.size > 1 && (i == 0 || i in plan.stageEnds))
+                                    Text("Stage ${plan.stageEnds.indexOf(i) + 2}", fontWeight = FontWeight.Bold)
+                                Text("${i + 1}. $s",fontSize=14.sp)
+                            }
                             if (!a.working && !a.fresh(plan)) Text("Design or selection changed. Decline and send a new request.",
                                 color = MaterialTheme.colorScheme.error)
                         } else if (service == null) {
                             Text("Open Settings to choose your model and HTTPS endpoint.")
+                        } else if (a.paused && !a.working) {
+                            Text(a.resumeLabel, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         } else if (a.entries.isEmpty() && !a.working) {
                             Text("${Cad.book.size} CAD commands · Pick parts in the view or describe what to make.",
                                 fontSize = 13.sp)
@@ -110,7 +121,7 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                             if (Cad.form != null || Cad.sketch != null) "Hide AI and finish or cancel the open tool first."
                             else "Waiting for the design to finish loading.", fontSize = 13.sp)
                         if (picks.size > CommandBook.PICKS && a.shareSelection) Text("Share up to 32 picks. Clear some or turn off Picks.", fontSize = 13.sp)
-                        if (a.automatic && plan == null && !a.working) Text(
+                        if (a.automatic && plan == null && !a.paused && !a.working) Text(
                             "#1 · Only visible body · ${Cad.scene.bodies.single().name.take(50)}", fontSize = 12.sp)
                         if (picks.isNotEmpty() && a.shareSelection && plan == null) {
                             Text(picks.take(CommandBook.PICKS).mapIndexed { i, p -> "#${i + 1} ${p.label}" }.joinToString("   "), fontSize = 12.sp)
@@ -127,38 +138,46 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                     Button(onClick = a::apply, enabled = a.fresh(plan)) { Text("Apply") }
                 }
             } else {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (mode in listOf(PickMode.FACE, PickMode.BODY, PickMode.EDGE, PickMode.AUTO)) {
-                        FilterChip(selected = Cad.pickMode == mode && !Cad.measure, enabled = enabled, onClick = {
-                            focus.clearFocus()
-                            Cad.measure = false
-                            Cad.pickMode = mode
-                        }, label = { Text(mode.title) })
+                if (a.paused) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = a::discard, enabled = !a.working) { Text("Discard") }
+                        Text("Continue uses up to ${a.requestBudget} more billable requests with the same inputs.",fontSize=12.sp)
                     }
-                    TextButton(onClick = { Cad.selection.clear(); Cad.push() }, enabled = enabled && picks.isNotEmpty()) { Text("Clear") }
-                }
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(a.shareSelection, { a.shareSelection = !a.shareSelection }, label = { Text(if (a.automatic) "Only body" else "Picks (${picks.size})") }, enabled = enabled)
-                    FilterChip(a.readOnly, { a.readOnly = !a.readOnly }, label = { Text("Read only") }, enabled = enabled)
-                    FilterChip(a.shareSummary, { a.shareSummary = !a.shareSummary }, label = { Text("Dimensions") }, enabled = enabled)
-                    FilterChip(a.shareView, { a.shareView = !a.shareView }, label = { Text("View") }, enabled = enabled)
-                    FilterChip(a.hasPhoto, { if (a.hasPhoto) a.reference(null) else {
-                        photoFor = Cad.design.uid
-                        photo.launch("image/*")
-                    } },
-                        label = { Text(if (a.hasPhoto) "Remove photo" else "+ Photo") }, enabled = enabled)
-                    FilterChip(a.allowFollowups, { a.allowFollowups = !a.allowFollowups },
-                        label = { Text("Tool lookups") }, enabled = enabled)
-                    FilterChip(a.historyEnabled, { a.historyEnabled = !a.historyEnabled }, label = { Text("Chat history") }, enabled = enabled)
+                } else {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (mode in listOf(PickMode.FACE, PickMode.BODY, PickMode.EDGE, PickMode.AUTO)) {
+                            FilterChip(selected = Cad.pickMode == mode && !Cad.measure, enabled = enabled, onClick = {
+                                focus.clearFocus()
+                                Cad.measure = false
+                                Cad.pickMode = mode
+                            }, label = { Text(mode.title) })
+                        }
+                        TextButton(onClick = { Cad.selection.clear(); Cad.push() }, enabled = enabled && picks.isNotEmpty()) { Text("Clear") }
+                    }
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(a.allowFollowups && !a.readOnly, { a.allowFollowups = !a.allowFollowups },
+                            label = { Text(if (a.requestBudget == 1) "Single request" else "Auto · up to ${a.requestBudget} calls") },
+                            enabled = enabled && !a.readOnly)
+                        FilterChip(a.shareSelection, { a.shareSelection = !a.shareSelection }, label = { Text(if (a.automatic) "Only body" else "Picks (${picks.size})") }, enabled = enabled)
+                        FilterChip(a.readOnly, { a.readOnly = !a.readOnly }, label = { Text("Read only") }, enabled = enabled)
+                        FilterChip(a.shareSummary, { a.shareSummary = !a.shareSummary }, label = { Text("Dimensions") }, enabled = enabled)
+                        FilterChip(a.shareView, { a.shareView = !a.shareView }, label = { Text("View") }, enabled = enabled)
+                        FilterChip(a.hasPhoto, { if (a.hasPhoto) a.reference(null) else {
+                            photoFor = Cad.design.uid
+                            photo.launch("image/*")
+                        } },
+                            label = { Text(if (a.hasPhoto) "Remove photo" else "+ Photo") }, enabled = enabled)
+                        FilterChip(a.historyEnabled, { a.historyEnabled = !a.historyEnabled }, label = { Text("Chat history") }, enabled = enabled)
+                    }
                 }
                 Row(Modifier.fillMaxWidth().padding(bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedTextField(a.draft, { if (it.length <= 6000) a.draft = it },
                         enabled = !a.working, modifier = Modifier.weight(1f), maxLines = 3,
-                        placeholder = { Text(if (a.readOnly) "Ask about the design" else "Describe a change") })
+                        placeholder = { Text(if (a.paused) "Optional details" else if (a.readOnly) "Ask about the design" else "Describe a change") })
                     if (a.canStop) OutlinedButton(onClick = a::stop) { Text("Stop") }
-                    else Button(onClick = { focus.clearFocus(); a.send() }, enabled = a.canSend) { Text("Send") }
+                    else Button(onClick = { focus.clearFocus(); a.send() }, enabled = a.canSend) { Text(if (a.paused) "Continue" else "Send") }
                 }
             }
         }
@@ -209,7 +228,7 @@ private fun Settings(a: AssistantController) {
                 }
                 Text("Send shares your prompt, up to six prior exchanges when enabled, and checked attachments. Picks share geometry and approximate dimensions. View shares the 3D canvas. Original CAD files stay on the phone. Only Apply changes the design.", fontSize = 13.sp)
                 Text("With Picks on, a single visible body is shared automatically when nothing is picked. The model can request measurements and face or edge geometry for shared parts. Turn off Picks to withhold them.", fontSize = 12.sp)
-                Text("Tool lookups allow up to four billable requests per Send for command help, measurements and corrections. Turn off Tool lookups for a single request. Changing connections clears this chat.", fontSize = 12.sp)
+                Text("Auto checks a temporary model in stages. Each Send or Continue can make up to ${CommandBook.MAX_CALLS} billable requests, including retries and repeated attachments. With Picks on, measurements of new and picked parts can be shared. Tap Auto for a single request. New chat discards drafts.", fontSize = 12.sp)
                 if (a.settingsError.isNotBlank()) Text(a.settingsError, color = MaterialTheme.colorScheme.error)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(onClick = {

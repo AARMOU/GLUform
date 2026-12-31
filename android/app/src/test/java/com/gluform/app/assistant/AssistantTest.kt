@@ -62,8 +62,8 @@ class AssistantTest {
         assertEquals(2, CadTools.validate(steps(pull, pull), context).descriptions.size)
         rejected { CadTools.validate(steps(), context) }
         val box = """{"op":"box","length":4,"width":3,"height":1,"x":0,"y":0,"z":0}"""
-        assertEquals(48, CadTools.validate(steps(*Array(48) { box }), context).descriptions.size)
-        rejected { CadTools.validate(steps(*Array(49) { box }), context) }
+        assertEquals(192, CadTools.validate(steps(*Array(192) { box }), context).descriptions.size)
+        rejected { CadTools.validate(steps(*Array(193) { box }), context) }
     }
 
     private val book = CommandBook(

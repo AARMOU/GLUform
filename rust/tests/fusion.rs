@@ -328,3 +328,35 @@ fn assistant_catalog_and_rejections() {
         }
     }
 }
+
+#[test]
+fn agent_draft_is_private_replayable_and_cannot_commit_open_sketches() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    let prior = stamp();
+    let open = plan(json!([{"op":"cad","command":"sketch.create","params":{"plane":"XY"}}]),json!([]));
+    let trial = ok("assistant.stage",json!({"plan":open,"geometry":false}));
+    assert_eq!(trial["draft"]["sketch_open"],true);
+    assert_eq!(run("assistant.apply",open)["ok"],false);
+    assert_eq!(stamp(),prior);
+    let initial = plan(json!([{"op":"box","length":3,"width":4,"height":5,"x":0,"y":0,"z":0}]),json!([]));
+    let a = ok("assistant.stage",json!({"plan":initial,"geometry":false}));
+    assert_eq!(a["draft"]["bodies"][0]["ref"],"@step.1.created_bodies.0");
+    assert!(a["draft"]["bodies"][0].get("measurement").is_none());
+    let mut query=json!({"plan":initial,"geometry":false,"query":{"kind":"measure","offset":0,"ref":"@step.1.created_bodies.0"}});
+    assert_eq!(run("assistant.stage",query.clone())["ok"],false);
+    query["geometry"]=json!(true);
+    let size=ok("assistant.stage",query.clone());
+    assert!((size["volume_mm3"].as_f64().unwrap()-60.0).abs() < 0.001);
+    query["query"]["ref"]=json!("Body1");
+    assert_eq!(run("assistant.stage",query.clone())["ok"],false);
+    let mut forbidden=initial.clone();
+    forbidden["steps"].as_array_mut().unwrap().push(json!({"op":"cad","command":"doc.open","params":{}}));
+    assert_eq!(run("assistant.stage",json!({"plan":forbidden,"geometry":true}))["ok"],false);
+    assert_eq!(stamp(),prior);
+    assert!(sizes().is_empty());
+    assert!(with(|b| b.session.undo.is_empty()));
+    ok("assistant.apply",initial.clone());
+    assert_eq!(run("assistant.stage",json!({"plan":initial,"geometry":true}))["ok"],false);
+    assert_eq!(sizes().len(),1);
+}

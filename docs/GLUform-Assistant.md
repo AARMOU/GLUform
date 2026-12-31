@@ -1,6 +1,6 @@
 # GLUform Assistant for Android
 
-The **GLUform CAD Agent** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). This build installs beside GLUform Assistant Test. Save the design as a new `.sc` file from the old app, open the copy here, and set up the model again. The apps have separate storage and settings.
+The **GLUform Agent 2** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). This build installs beside GLUform CAD Agent and GLUform Assistant Test. Save the design as a new `.sc` file from the old app, open the copy here, and set up the model again. The apps have separate storage and settings.
 
 ## Connect a model
 
@@ -25,6 +25,14 @@ Use a model with native tool calling for edits. Use a vision-capable model for p
 4. Review the operations and dimensions generated locally from the proposal. **Preview** computes a disposable model. Rotate, pan, pinch to zoom or double tap to fit. **Decline** leaves the design alone. **Apply** evaluates the approved steps together and commits only if every step succeeds. A changed design or selection invalidates a pending edit.
 5. Use **Undo** to revert an approved group in one action. After a later edit, use the normal design history. Save imported Fusion geometry as a new `.sc` design. The source `.f3d` stays untouched.
 
+### Automatic stages
+
+With **Auto** on, the model can add a stage, revise its most recent stage, start over, or finish after reviewing the checked result. One stage has up to 24 operations. GLUform replays the whole draft against the original design on a temporary copy, returning numerical measurements and references to new geometry. A sketch can stay open between stages. It has to be closed before final review.
+
+If a response gets cut off, GLUform rejects the partial edits and requests a smaller stage. A failed trial leaves the previous draft in place. Overlapping edit calls are rejected together. The app can answer up to four read-only lookups together. Each Send or Continue stops after 12 provider calls, four unsuccessful correction attempts, or the time limit. If a draft exists you can add details and tap **Continue**, or **Discard**. Stopping a request can preserve successfully checked stages. A draft exists only in memory and is lost on app shutdown, document change or New chat. **Apply** still requires approval and the whole sequence can be undone at once.
+
+Tap **Auto** to use **Single request**. This limits each message to one provider call with a single complete proposal of up to 48 steps. Read only also uses one request.
+
 ### Try these requests
 
 - On a cylinder 5 mm in diameter and 10 mm tall along Z, ask “Drill a centered 3 mm through-hole along Z.” The bore uses the body's bounding box center and one of the world axes. Its expected wall thickness is 1 mm. Use a specific point and direction for an off-center hole or a rotated cylinder.
@@ -35,7 +43,7 @@ Use a model with native tool calling for edits. Use a vision-capable model for p
 
 The app intersects the native design command policy with the current engine registry. It shows the count in a new chat. The catalog covers sketches and constraints, booleans, holes, extrusions, revolves, fillets, patterns, transforms, surfaces, sheet metal, components, joints, parameters and timeline edits. Support depends on the individual command, geometry, engine and model. Imported Fusion bodies do not restore the original Fusion feature timeline.
 
-Each proposal can use up to 32 picks and 48 operations. A later step can use a previous step's result. The model can look up command parameters and request measurements or a page of up to 24 faces or edges for a shared pick. Commands use numbered references such as `@1.body`, `@1.point`, `@1.normal` and `@step.1.sketch`. Native parameters and references are checked locally. Trials run on a copy. Review the entire proposal, including which parts are affected. A successful trial means the engine accepted the steps. Verify that the dimensions, location and resulting shape meet your intent.
+A staged proposal can use up to 32 picks and 192 operations in total, subject to payload and geometry limits. A later step can use a previous step's result. The model can look up command parameters and request measurements or a page of up to 24 faces or edges for a shared pick. Commands use numbered references such as `@1.body`, `@1.point`, `@1.normal` and `@step.1.sketch`. Native parameters and references are checked locally. Trials run on a copy. Review the entire proposal, including which parts are affected. A successful trial means the engine accepted the steps. Verify that the dimensions, location and resulting shape meet your intent.
 
 The assistant cannot run scripts, operate the phone, choose files, export or send designs, change credentials or control the application's history. File operations and the final approval stay with you. Finish a sketch in progress before starting an AI request. An AI plan that opens a sketch must finish it within the proposal.
 
@@ -45,13 +53,17 @@ The assistant cannot run scripts, operate the phone, choose files, export or sen
 | --- | --- |
 | Prompt | Your request, current model ID, system instructions and tool definitions when editing is enabled |
 | Chat history, initially on | Up to six recent text exchanges and edit outcomes. Previous images are excluded. Text can contain details from earlier attachments. |
-| Picks, initially on | Numbered selections including the sole visible body when there is no explicit pick. Shares mesh sizes, applicable hit points and normals. Tool lookups can also share numeric geometry and measurements for those parts. |
+| Picks, initially on | Numbered selections including the sole visible body when there is no explicit pick. Shares mesh sizes, applicable hit points and normals. Tool lookups and stage checks can also share numeric geometry and measurements of those parts and newly created bodies. |
 | Dimensions, initially off | Visible bounds and counts, bounds of shared bodies and recent sketch and timeline IDs, types and numeric details. Read only can include measurements of a single shared part. Mesh estimates can differ from exact geometry. |
-| Tool lookups, initially on | Up to four billable requests to the chosen provider for a single Send. A follow-up can repeat the original inputs, including images, with command help, geometry, or a failed proposal and a correction request. Turn this off for one request. |
+| Auto, initially on | Up to 12 billable requests to the chosen provider for each Send or Continue. A follow-up can repeat the original inputs, including images, with command help, geometry, or a failed proposal and a correction request. Turn this off for one request. |
 | View, initially off | A JPEG of the CAD surface for this turn |
 | Photo, initially empty | A selected PNG, JPEG or WebP of up to 16 MiB, resized and re-encoded as JPEG |
 
 The original CAD file, native command log and file paths are excluded from automatically generated context. Review anything you type or attach. Provider retention and billing depend on that service. The chat keeps up to 48 entries in memory and clears on a new document, a connection change or **New chat**. Hiding the panel keeps the conversation and any pending review.
+
+### Guitar demo
+
+The automated fixture uses synthetic model replies and the desktop CAD bridge to build a concept with a periodic spline, a 45 mm extrusion, two rectangular 72 × 40 × 20 mm pickup recesses, and a 56 mm wide neck recess 16 mm deep. It simulates a cut-off response, verifies the cavity depths, previews, applies, undoes, redoes, saves and reopens the result. It exercises the assistant without contacting a provider. The demo has provisional dimensions. Confirm the actual neck heel, fret layout, bridge, saddle compensation, pickup sizes and mounting hardware before planning any machining.
 
 ## Verification
 

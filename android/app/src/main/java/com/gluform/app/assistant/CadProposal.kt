@@ -61,13 +61,14 @@ internal data class RequestContext(
 }
 
 internal data class Proposal(
-    val context: RequestContext, val descriptions: List<String>, val payload: String, val effect: String = ""
+    val context: RequestContext, val descriptions: List<String>, val payload: String, val effect: String = "",
+    val stageEnds: List<Int> = emptyList()
 )
 
 /** A single proposal is reviewed as a whole. Only local code can supply body identities. */
 internal object CadTools {
     const val NAME = "propose_cad_edits"
-    const val DESCRIPTION = "Propose up to 48 steps as a single change for local preview and approval. Use mm. " +
+    const val DESCRIPTION = "Propose CAD steps for local checks and user approval. Use mm. " +
         "Use a target number from this turn only. You may reuse targets in consecutive edits. " +
         "Box and sphere use centre XYZ, cylinder uses base XYZ and grows along +Z. " +
         "Move and copy use XYZ offsets. A positive pull raises a face, negative cuts."
@@ -87,7 +88,7 @@ internal object CadTools {
         .put("properties", properties).put("required", JSONArray(properties.keys().asSequence().toList()))
         .put("additionalProperties", false)
 
-    fun schema(): JSONObject {
+    fun schema(staged: Boolean = false, limit: Int = CommandBook.SINGLE_LIMIT): JSONObject {
         val variants = JSONArray()
         for ((op, names) in fields) {
             val properties = JSONObject().put("op", JSONObject().put("type", "string")
@@ -108,9 +109,16 @@ internal object CadTools {
             .put("op", JSONObject().put("type","string").put("enum",JSONArray().put("cad")))
             .put("command", JSONObject().put("type","string").put("description","An exact command ID from the CAD catalog"))
             .put("params", JSONObject().put("type","object").put("additionalProperties",true))))
-        return schema(JSONObject().put("steps", JSONObject().put("type", "array")
-            .put("minItems", 1).put("maxItems", CommandBook.LIMIT)
-            .put("items", JSONObject().put("anyOf", variants))))
+        val props = JSONObject().put("steps", JSONObject().put("type", "array")
+            .put("minItems", if (staged) 0 else 1).put("maxItems", limit)
+            .put("items", JSONObject().put("anyOf", variants)))
+        if (staged) {
+            props.put("mode", JSONObject().put("type","string")
+                .put("enum",JSONArray(listOf("stage","revise","restart","finish"))))
+            props.put("note", JSONObject().put("type","string").put("maxLength",600)
+                .put("description","Brief progress and work remaining, or a summary for finish."))
+        }
+        return schema(props)
     }
 
     fun validate(input: JSONObject, context: RequestContext, book: CommandBook = CommandBook.EMPTY): Proposal {
@@ -119,7 +127,7 @@ internal object CadTools {
         val items = input.getJSONArray("steps")
         require(items.length() in 1..CommandBook.LIMIT)
         val accepted = JSONArray()
-        require(input.toString().length <= 64000)
+        require(input.toString().toByteArray().size <= 196608)
         val descriptions = ArrayList<String>()
         for (i in 0 until items.length()) {
             val raw = items.getJSONObject(i)

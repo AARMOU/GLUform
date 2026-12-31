@@ -95,18 +95,31 @@ jobs:
           cd rust
           printf '[{"command":"solid.box","params":{"length":60,"width":30,"height":10}},{"command":"sketch.create","params":{"plane":"XY"}},{"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[20,10]}},{"command":"@scenefile","path":"%s/test-scene.bin"}]' "$RUNNER_TEMP" > "$RUNNER_TEMP/scene.json"
           cargo run --locked --profile fusion-ci --bin cadhost -- run "$RUNNER_TEMP/scene.json"
+          cargo build --locked --profile fusion-ci --example agent_fixture
+          export GLUFORM_AGENT_HOST="$PWD/target/fusion-ci/examples/agent_fixture"
+          export GLUFORM_GUITAR_OUTPUT="$RUNNER_TEMP/GLUform-Guitar-Demo.sc"
           cd ../android
-          GLUFORM_SCENE="$RUNNER_TEMP/test-scene.bin" gradle --no-daemon :app:testDebugUnitTest
+          GLUFORM_SCENE="$RUNNER_TEMP/test-scene.bin" gradle --no-daemon :app:testDebugUnitTest || {
+            python3 - <<'PY'
+          import glob,xml.etree.ElementTree as ET
+          for f in glob.glob("app/build/test-results/testDebugUnitTest/TEST-*AgentTest.xml"):
+              for failure in ET.parse(f).findall(".//failure"):
+                  print((failure.text or "")[:1800])
+          PY
+            exit 1
+          }
+          test -s "$GLUFORM_GUITAR_OUTPUT"
+          sha256sum "$GLUFORM_GUITAR_OUTPUT"
       - name: Verify JVM suite and require all Fusion tests
         run: |
           python3 - <<'PY'
           import glob, xml.etree.ElementTree as ET
           reports = [ET.parse(f).getroot() for f in glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml")]
           assert reports
-          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest"]:
+          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest"]:
               suite = next(r for r in reports if r.attrib['name'].split('.')[-1]==name)
               assert int(suite.attrib["tests"])>int(suite.attrib["skipped"])
-          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest'])
+          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest','AgentTest'])
           print("JVM results", {k:sum(int(r.attrib[k]) for r in reports) for k in ["tests","failures","errors","skipped"]})
           PY
           test "${{ steps.tests.outcome }}" = success
@@ -128,14 +141,14 @@ jobs:
         working-directory: android
         run: |
           gradle --no-daemon :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-CAD-Agent-arm64.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-Agent-2-arm64.apk
           cd ..
-          apk=GLUform-CAD-Agent-arm64.apk
+          apk=GLUform-Agent-2-arm64.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --verbose --print-certs "$apk"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
-          grep -F "package: name='com.gluform.app.diagnostics.cadagent'" "$RUNNER_TEMP/badging"
-          grep -F "application-label:'GLUform CAD Agent'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.gluform.app.diagnostics.agent2'" "$RUNNER_TEMP/badging"
+          grep -F "application-label:'GLUform Agent 2'" "$RUNNER_TEMP/badging"
           unzip -p "$apk" lib/arm64-v8a/libcadbridge.so > "$RUNNER_TEMP/packaged.so"
           readelf -h "$RUNNER_TEMP/packaged.so" | grep 'AArch64'
           readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep Java_com_gluform
@@ -145,7 +158,14 @@ jobs:
       - name: Upload verified GLUform debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: GLUform-CAD-Agent-arm64
-          path: GLUform-CAD-Agent-arm64.apk
+          name: GLUform-Agent-2-arm64
+          path: GLUform-Agent-2-arm64.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the checked example design
+        uses: actions/upload-artifact@v4
+        with:
+          name: GLUform-Guitar-Demo
+          path: ${{ runner.temp }}/GLUform-Guitar-Demo.sc
           if-no-files-found: error
           retention-days: 14

@@ -125,11 +125,66 @@ fn picks<'a>(session: &Session, input: &'a Value) -> Checked<&'a Vec<Value>> {
     Ok(targets)
 }
 
-fn evaluate(source: &Session, input: &Value) -> Checked<(Session,Value)> {
+// A draft is replayed from the stamped design on every turn. There is no second
+// live document or global draft handle to leak across a cancellation or file change.
+// Return only references and numerical facts about picked or newly created bodies.
+fn observations(source: &Session, copy: &Session, targets: &[Value], replies: &[Value], options: &Value)
+    -> Checked<Value>
+{
+    let share = options["geometry"].as_bool().ok_or(BAD)?;
+    let mut data = json!({"step_count":replies.len(), "sketch_open":copy.active_sketch.is_some()});
+    let mut sketches = Vec::new();
+    let mut refs = Vec::new();
+    let initial = source.world_state().map_err(|e| e.to_string())?;
+    let world = copy.world_state().map_err(|e| e.to_string())?;
+    let present = |name: &str| world.bodies.iter().any(|b| b.name == name) && copy.body_visible(name);
+    for (i, reply) in replies.iter().enumerate() {
+        let n = i + 1;
+        if reply["sketch"].is_number() {
+            sketches.push(format!("@step.{n}.sketch"));
+        }
+        let Some(made) = reply["created_bodies"].as_array() else { continue; };
+        for (j, body) in made.iter().enumerate() {
+            let Some(name) = body.as_str() else { continue; };
+            if present(name) && !initial.bodies.iter().any(|b| b.name == name) {
+                refs.push((format!("@step.{n}.created_bodies.{j}"), name));
+            }
+        }
+    }
+    for (i, target) in targets.iter().enumerate() {
+        let name = target["body"].as_str().ok_or(BAD)?;
+        if present(name) { refs.push((format!("@{}.body",i+1), name)); }
+    }
+    // A query is evaluated on the current scratch geometry, never on the corresponding
+    // old body in the live model. No free-form name is accepted from the provider.
+    if let Some(query) = options.get("query") {
+        if !share { return Err(BAD.into()); }
+        let key = query["ref"].as_str().ok_or(BAD)?;
+        let kind = query["kind"].as_str().ok_or(BAD)?;
+        let offset = query["offset"].as_u64().filter(|n| *n <= 1_000_000).ok_or(BAD)?;
+        let (_,name) = refs.iter().find(|(id,_)| id == key).ok_or(BAD)?;
+        return cad_tools::geometry(copy,name,kind,offset as usize);
+    }
+    let mut bodies = Vec::new();
+    for (i,(id, name)) in refs.iter().take(64).enumerate() {
+        let mut item = json!({"ref":id});
+        if share && i < 6 && copy.active_sketch.is_none() {
+            if let Ok(numbers) = cad_tools::geometry(copy,name,"measure",0) {
+                item["measurement"] = numbers;
+            }
+        }
+        bodies.push(item);
+    }
+    data["bodies"] = json!(bodies);
+    data["sketch_refs"] = json!(sketches);
+    Ok(data)
+}
+
+fn evaluate(source: &Session, input: &Value, stage: Option<&Value>) -> Checked<(Session,Value)> {
     exact(input, &["uid", "revision", "targets", "steps"])?;
     let targets = picks(source, input)?;
     let steps = input["steps"].as_array().filter(|a| (1..=cad_tools::LIMIT).contains(&a.len())).ok_or(BAD)?;
-    if input.to_string().len() > 196608 { return Err(BAD.into()); }
+    if input.to_string().len() > 262144 { return Err(BAD.into()); }
     let mut copy = source.scratch();
     let original_check = source.command_check();
     copy.set_command_check(Some(Arc::new(move |id, params, session| {
@@ -162,9 +217,18 @@ fn evaluate(source: &Session, input: &Value) -> Checked<(Session,Value)> {
                 else { affected.insert(v.to_owned()); }
             }
         }
+        // A long plan has one undo point. Keep the open sketch's own history
+        // until sketch.finish has grouped it, then drop intermediate snapshots.
+        if copy.active_sketch.is_none() { copy.undo.truncate(1); }
         replies.push(reply);
     }
-    if copy.active_sketch.is_some() { return Err("End the sketch with sketch.finish.".into()); }
+    if copy.active_sketch.is_some() {
+        if let Some(options) = stage {
+            let facts = observations(source,&copy,targets,&replies,options)?;
+            return Ok((copy, json!({"steps":steps.len(),"before":before,"after":before,"draft":facts})));
+        }
+        return Err("End the sketch with sketch.finish.".into());
+    }
     if Arc::ptr_eq(&source.doc, &copy.doc) || copy.undo.is_empty() {
         return Err("The proposal made no undoable design change.".into());
     }
@@ -178,9 +242,12 @@ fn evaluate(source: &Session, input: &Value) -> Checked<(Session,Value)> {
     });
     copy.redo.clear();
     copy.unprime();
-    let summary = json!({"steps":steps.len(),"before":before,"after":after,
+    let mut summary = json!({"steps":steps.len(),"before":before,"after":after,
         "affected":affected.iter().take(12).collect::<Vec<_>>(),"removed":removed.iter().take(12).collect::<Vec<_>>(),
         "removed_count":removed.len()});
+    if let Some(options) = stage {
+        summary["draft"] = observations(source,&copy,targets,&replies,options)?;
+    }
     Ok((copy, summary))
 }
 
@@ -195,6 +262,12 @@ pub(crate) fn run(b: &mut Bridge, cmd: &str, input: &Value) -> Checked<Value> {
             let offset = input["offset"].as_u64().filter(|n| *n <= 1_000_000).ok_or(BAD)?;
             cad_tools::geometry(&b.session,name,kind,offset as usize)
         }
+        "assistant.stage" => {
+            // Trial only. Open sketches can continue into the next stage. Neither
+            // Preview nor Apply accepts this envelope or an unfinished sketch.
+            let (_,summary) = evaluate(&b.session,&input["plan"],Some(input))?;
+            if input.get("query").is_some() { Ok(summary["draft"].clone()) } else { Ok(summary) }
+        }
         "assistant.undo" => {
             exact(input, &["uid","revision"])?;
             check_design(&b.session,input)?;
@@ -204,7 +277,7 @@ pub(crate) fn run(b: &mut Bridge, cmd: &str, input: &Value) -> Checked<Value> {
             b.session.execute("edit.undo",&json!({})).map_err(|e| e.to_string())
         }
         "assistant.check" | "assistant.apply" => {
-            let (evaluated, summary) = evaluate(&b.session,input)?;
+            let (evaluated, summary) = evaluate(&b.session,input,None)?;
             if cmd == "assistant.apply" { b.session.accept_computed(evaluated); }
             Ok(summary)
         }
@@ -216,7 +289,7 @@ pub(crate) fn run(b: &mut Bridge, cmd: &str, input: &Value) -> Checked<Value> {
 pub fn preview(payload: &str) -> Checked<Vec<u8>> {
     let input = serde_json::from_str(payload).map_err(|_| BAD)?;
     with(|b| {
-        let mut staged = Bridge { session: evaluate(&b.session, &input)?.0, pick: Vec::new() };
+        let mut staged = Bridge { session: evaluate(&b.session, &input,None)?.0, pick: Vec::new() };
         Ok(scene_of(&mut staged))
     })
 }

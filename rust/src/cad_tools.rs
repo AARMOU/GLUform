@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 type Checked<T> = Result<T, String>;
 const BAD: &str = "Unsupported CAD parameters";
 const DENIED: &str = "This command is outside the assistant's design tools";
-pub(super) const LIMIT: usize = 48;
+pub(super) const LIMIT: usize = 192;
 
 fn permitted(spec: &CommandSpec) -> bool {
     static APPROVED: OnceLock<HashSet<&'static str>> = OnceLock::new();

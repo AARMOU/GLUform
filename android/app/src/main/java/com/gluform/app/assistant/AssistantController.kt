@@ -18,12 +18,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import org.json.JSONArray
 
 internal data class ChatEntry(val question: String, val answer: String, val result: String = "",
                               val usedImage: Boolean = false, val outcome: String = "", val calls: Int = 1)
 
 /** Main-thread state. Each document and provider gets its own ephemeral conversation. */
 internal class AssistantController(context: Context, private val scope: CoroutineScope) {
+    private class Session(
+        val info: RequestContext, val question: String, val context: JSONObject,
+        val pictures: List<String>, val past: List<Exchange>, val model: CadDraft = CadDraft()
+    )
+    private var active: Session? = null
+    private var checkpoint by mutableStateOf<Session?>(null)
+    val paused get() = checkpoint != null
+    val resumeLabel get() = checkpoint?.let {
+        if (current(it.info)) it.model.progress + (if (it.model.inSketch) " · sketch open" else "")
+        else "Design or selection changed. Restore the picks or discard this draft."
+    }.orEmpty()
+    val requestBudget get() = if (allowFollowups && !readOnly) CommandBook.MAX_CALLS else 1
+
     private val app = context.applicationContext
     private val storage = ProviderStore(app)
     private var loaded = false
@@ -33,7 +47,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     private var job: Job? = null
     private var photo by mutableStateOf<String?>(null)
     private var undoAt by mutableStateOf<DesignStamp?>(null)
-    val canUndo get() = undoAt == Cad.design && Cad.canUndo && Cad.busy == 0 && !working && pending == null
+    val canUndo get() = !paused && undoAt == Cad.design && Cad.canUndo && Cad.busy == 0 && !working && pending == null
     val hasPhoto get() = photo != null
     var provider by mutableStateOf<Provider?>(null)
         private set
@@ -63,7 +77,8 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     val canStop get() = working && job != null
     val canUseDesign get() = uid >= 0L && uid == Cad.design.uid && Cad.busy == 0 && Cad.sketch == null && Cad.form == null
     val canSend get() = provider != null && !settingsBusy && !working && pending == null &&
-        draft.isNotBlank() && canUseDesign && (!shareSelection || Cad.selection.size <= CommandBook.PICKS)
+        (checkpoint?.let { current(it.info) } ?: draft.isNotBlank()) && canUseDesign &&
+        (!shareSelection || Cad.selection.size <= CommandBook.PICKS)
 
     fun show() {
         visible = true
@@ -111,6 +126,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
 
     fun clear() {
         stop()
+        checkpoint = null
         entries.clear()
         draft = ""
         status = ""
@@ -122,7 +138,25 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         undoAt = null
     }
 
+    private fun preserve() {
+        active?.takeIf { it.model.count>0 && current(it.info) }?.let {
+            checkpoint = it
+            draft = ""
+            photo = null
+            shareView = false
+        }
+    }
+
+    fun discard() {
+        if (working) return
+        checkpoint = null
+        draft = ""
+        status = "Draft discarded. No changes applied."
+    }
+
     fun stop() {
+        preserve()
+        active = null
         serial++
         request?.stop()
         request = null
@@ -137,6 +171,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         preview = null
         photo = null
         provider = null
+        checkpoint = null
     }
 
     fun reference(uri: Uri?) {
@@ -166,8 +201,10 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     fun send() {
         val service = provider ?: return
         if (!canSend) return
-        val question = draft.trim()
-        val info = RequestContext(Cad.design, if (shareSelection) targets() else emptyList(), shareSummary, shareSelection, automatic)
+        val saved = checkpoint
+        val addition = draft.trim()
+        val question = saved?.question ?: addition
+        val info = saved?.info ?: RequestContext(Cad.design, if (shareSelection) targets() else emptyList(), shareSummary, shareSelection, automatic)
         val scene = Cad.scene
         val multi = allowFollowups
         val book = Cad.book
@@ -187,10 +224,10 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         status = if (includeView) "Capturing the CAD view…" else "Preparing request…"
         job = scope.launch {
             try {
-                val pictures = mutableListOf<String>()
+                val pictures = saved?.pictures?.toMutableList() ?: mutableListOf<String>()
                 if (includeView) pictures.add(Attachments.view(checkNotNull(Cad.viewport)))
                 if (image != null) pictures.add(image)
-                val context = withContext(Dispatchers.Default) {
+                val context = saved?.context ?: withContext(Dispatchers.Default) {
                     val data = info.providerContext(scene, sketches, features)
                     if (info.shareSummary) {
                         for (name in listOf("timeline","sketches")) {
@@ -212,15 +249,24 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                     }
                     data
                 }
+                val session = saved ?: Session(info,question,context,pictures,past)
+                if (saved != null && addition.isNotBlank()) {
+                    val details = context.optJSONArray("user_clarifications") ?: JSONArray()
+                    details.put(addition)
+                    if (details.length() > 6) details.remove(0)
+                    context.put("user_clarifications",details)
+                }
+                active = session
                 val turn = CadTurn(info,book,read,multi,
                     valid = { id == serial && isActive && current(info) && canUseDesign },
                     native = { command, payload -> Cad.assistantQuery(command, payload) },
                     progress = { if (id == serial) status = it })
-                val outcome = withTimeout(240_000L) {
-                    turn.run(context) { round, more, input ->
-                        status = "Request $round · ${service.uri.host}…"
+                val outcome = withTimeout(if (multi && !read) 720_000L else 180_000L) {
+                    turn.run(context,session.model) { round, more, input ->
+                        val checked = if (session.model.count > 0) " · ${session.model.progress}" else ""
+                        status = "Request $round of $requestBudget$checked · ${service.uri.host}…"
                         val body = withContext(Dispatchers.Default) {
-                            ModelApi.request(service,past,question,input,pictures,read,book,more)
+                            ModelApi.request(service,session.past,question,input,pictures,read,book,more)
                         }
                         if (id != serial || !current(info) || !canUseDesign) throw RequestFailure("The model or picks changed. Send again.")
                         withContext(Dispatchers.IO) { call.send(service,body,read) }
@@ -230,11 +276,17 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                 val proposal = outcome.proposal
                 if (entries.size >= 48) entries.removeAt(0)
                 pending = proposal
-                entries.add(ChatEntry(question, outcome.answer, usedImage = pictures.isNotEmpty(), calls = outcome.calls))
+                checkpoint = session.takeIf { outcome.paused }
+                val sent = if (saved == null) question else addition.ifBlank { "Continue the draft" }
+                entries.add(ChatEntry(sent, outcome.answer, usedImage = pictures.isNotEmpty(), calls = outcome.calls))
                 draft = ""
                 photo = null
                 shareView = false
-                status = if (proposal != null) "" else "Reply only. No design changes."
+                status = when {
+                    outcome.paused -> "Draft paused. Continue or add details below."
+                    proposal != null -> ""
+                    else -> "Reply only. No design changes."
+                }
             } catch (_: TimeoutCancellationException) {
                 call.stop()
                 if (id == serial) status = "Provider timed out. No changes applied."
@@ -242,7 +294,13 @@ internal class AssistantController(context: Context, private val scope: Coroutin
             catch (e: RequestFailure) { if (id == serial) status = e.display }
             catch (_: Exception) { if (id == serial) status = "Could not finish the request. Check the view, picks and connection." }
             finally {
-                if (id == serial) { request = null; working = false; job = null }
+                if (id == serial) {
+                    if (pending == null) preserve()
+                    active = null
+                    request = null
+                    working = false
+                    job = null
+                }
             }
         }
     }

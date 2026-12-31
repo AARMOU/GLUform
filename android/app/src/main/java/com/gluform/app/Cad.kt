@@ -256,7 +256,7 @@ object Cad : ViewportHost {
 
     /** Read or simulate on the same queue as edits. No snapshot, history or live pick changes. */
     internal suspend fun assistantQuery(cmd: String, payload: String): JSONObject {
-        require(cmd == "assistant.check" || cmd == "assistant.geometry")
+        require(cmd == "assistant.check" || cmd == "assistant.geometry" || cmd == "assistant.stage")
         return suspendCancellableCoroutine { waiter ->
             engine.execute {
                 if (waiter.isActive) {
