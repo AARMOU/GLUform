@@ -30,7 +30,7 @@ internal class Provider(val format: Protocol, val endpoint: String, val model: S
 }
 
 internal data class Exchange(val prompt: String, val answer: String)
-internal class Reply(val answer: String, val edits: JSONObject? = null)
+internal class Reply(val answer: String, val edits: JSONObject? = null, val lookup: JSONObject? = null)
 internal class RequestFailure(val display: String) : IOException(display)
 
 /** No token, local storage path, body name, engine log or raw CAD file goes in the prompt. */
@@ -48,11 +48,16 @@ internal object ModelApi {
     private fun role(name: String, text: Any) = JSONObject().put("role", name).put("content", text)
 
     fun request(provider: Provider, history: List<Exchange>, prompt: String, context: JSONObject,
-                images: List<String>, readOnly: Boolean): JSONObject {
+                images: List<String>, readOnly: Boolean, book: CommandBook = CommandBook.EMPTY,
+                canLookUp: Boolean = false): JSONObject {
         require(prompt.isNotBlank() && prompt.length <= 6000 && images.size <= 2)
         val style = provider.format
         val body = JSONObject().put("model", provider.model)
-        val system = SYSTEM + if (readOnly) READ_ONLY else ""
+        val system = SYSTEM + when {
+            readOnly -> READ_ONLY
+            book.size > 0 -> "\n" + CommandBook.rules(book, canLookUp)
+            else -> ""
+        }
         val messages = JSONArray()
         if (style == Protocol.CHAT) messages.put(role("system", system))
         for (turn in history.takeLast(6)) {
@@ -73,20 +78,24 @@ internal object ModelApi {
         }
         messages.put(role("user", if (images.isEmpty()) text else content))
         when (style) {
-            Protocol.CHAT -> {
-                body.put("messages", messages)
-                if (!readOnly) body.put("tools", JSONArray().put(JSONObject().put("type", "function")
-                    .put("function", function())))
+            Protocol.CHAT -> body.put("messages", messages)
+            Protocol.RESPONSES -> body.put("input", messages).put("instructions", system)
+                .put("store", false).put("max_output_tokens", 6144)
+            Protocol.MESSAGES -> body.put("system", system).put("messages", messages).put("max_tokens", 6144)
+        }
+        if (!readOnly) {
+            val tools = JSONArray()
+            fun add(f: JSONObject) {
+                tools.put(when (style) {
+                    Protocol.CHAT -> JSONObject().put("type", "function").put("function", f)
+                    Protocol.RESPONSES -> f.put("type", "function").put("strict", false)
+                    Protocol.MESSAGES -> JSONObject().put("name", f.getString("name"))
+                        .put("description", f.getString("description")).put("input_schema", f.getJSONObject("parameters"))
+                })
             }
-            Protocol.RESPONSES -> {
-                body.put("input", messages).put("instructions", system).put("store", false).put("max_output_tokens", 4096)
-                if (!readOnly) body.put("tools", JSONArray().put(function().put("type", "function").put("strict", false)))
-            }
-            Protocol.MESSAGES -> {
-                body.put("system", system).put("messages", messages).put("max_tokens", 4096)
-                if (!readOnly) body.put("tools", JSONArray().put(JSONObject().put("name", CadTools.NAME)
-                    .put("description", CadTools.DESCRIPTION).put("input_schema", CadTools.schema())))
-            }
+            add(function())
+            if (canLookUp && book.size > 0) add(CommandBook.lookupTool())
+            body.put("tools", tools)
         }
         return body
     }
@@ -94,9 +103,15 @@ internal object ModelApi {
     fun response(format: Protocol, payload: JSONObject, readOnly: Boolean): Reply {
         val text = mutableListOf<String>()
         var edits: JSONObject? = null
+        var lookup: JSONObject? = null
         fun call(obj: JSONObject, input: Boolean = false) {
-            require(!readOnly && edits == null && obj.getString("name") == CadTools.NAME)
-            edits = if (input) obj.getJSONObject("input") else JSONObject(obj.getString("arguments"))
+            require(!readOnly && edits == null && lookup == null)
+            val args = if (input) obj.getJSONObject("input") else JSONObject(obj.getString("arguments"))
+            when (obj.getString("name")) {
+                CadTools.NAME -> edits = args
+                CommandBook.LOOKUP -> lookup = args
+                else -> error("Unknown tool")
+            }
         }
         fun collect(parts: JSONArray, nested: Boolean = false) {
             for (i in 0 until parts.length()) {
@@ -144,12 +159,12 @@ internal object ModelApi {
             }
         }
         val message = text.joinToString("\n").trim().take(10000)
-        require(message.isNotEmpty() || edits != null)
-        return Reply(message, edits)
+        require(message.isNotEmpty() || edits != null || lookup != null)
+        return Reply(message, edits, lookup)
     }
 }
 
-/** Single use. IO only. No redirects, automatic provider switching, or raw error bodies. */
+/** Sequential calls within one cancellable turn. IO only. No redirects, automatic provider switching, or raw error bodies. */
 internal class ModelCall {
     private val active = AtomicReference<HttpsURLConnection?>(null)
     private val stopped = AtomicBoolean(false)

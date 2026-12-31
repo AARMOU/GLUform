@@ -219,3 +219,112 @@ fn assistant_pick_and_pull_imported_face() {
     assert!((sizes()[0][2] - 10.0).abs() < 0.001);
     assert_eq!(fs::read(&part).unwrap(), original);
 }
+
+fn plan(steps: Value, targets: Value) -> Value {
+    let mut request = stamp();
+    request["targets"] = targets;
+    request["steps"] = steps;
+    request
+}
+
+fn volume() -> f64 {
+    ok("inspect.measure",json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+#[test]
+fn assistant_bores_selected_cylinder_and_undo_restores_material() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    ok("solid.cylinder",json!({"diameter":5,"height":10,"base":[0,0,0],"axis":"Z","operation":"new"}));
+    let name = bounds().remove(0).0;
+    let targets = json!([{"kind":"body","body":name}]);
+    let original = volume();
+    for kind in ["faces","edges","measure"] {
+        let mut query = stamp();
+        query["targets"] = targets.clone();
+        query["kind"] = json!(kind);
+        query["offset"] = json!(0);
+        query["target"] = json!(1);
+        let data = ok("assistant.geometry",query);
+        assert!(!data.to_string().contains(&name));
+        if kind=="measure" { assert!(data["volume_mm3"].is_number()); }
+        else { assert!(data["items"].as_array().is_some_and(|arr| !arr.is_empty())); }
+    }
+    let bore = plan(json!([{"op":"bore","axis":"Z","diameter":3,"target":1}]), targets.clone());
+    let prior = stamp();
+    ok("assistant.check",bore.clone());
+    assert!(cadbridge::assistant::preview(&bore.to_string()).unwrap().len()>12);
+    assert_eq!(stamp(),prior);
+    assert_eq!(volume(),original);
+    ok("assistant.apply",bore);
+    assert_eq!(sizes().len(),1);
+    let ring=volume();
+    let expected = 40.0*std::f64::consts::PI;
+    assert!((ring - expected).abs() < 0.15, "expected hollow cylinder, got {ring}");
+    let _ = cadbridge::scene();
+    let hits = |x| -> Value { serde_json::from_str(&cadbridge::pick([x,0.0,15.0],[0.0,0.0,-1.0],0.01,0.0)).unwrap() };
+    assert!(hits(0.0)["face"].is_null());
+    assert!(hits(2.0)["face"].is_object());
+    ok("assistant.undo",stamp());
+    assert!((volume()-original).abs()<0.001);
+    let hole = plan(json!([{"op":"cad","command":"solid.hole","params":{"targets":["@1.body"],"position":[0,0,10],"diameter":3}}]),targets);
+    ok("assistant.apply",hole);
+    assert!((volume()-ring).abs()<0.001);
+    println!("Verified 5 x 10 mm cylinder, axial 3 mm hole, open ray, wall, undo and native hole. Volume = {ring} mm3");
+}
+
+#[test]
+fn assistant_multi_step_sketch_and_boolean() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    let turns = plan(json!([
+        {"op":"cad","command":"sketch.create","params":{"plane":"XY"}},
+        {"op":"cad","command":"sketch.rectangle.two_point","params":{"p0":[-10,-10],"p1":[10,10]}},
+        {"op":"cad","command":"sketch.finish","params":{}},
+        {"op":"cad","command":"solid.extrude","params":{"sketch":"@step.1.sketch","distance":8,"operation":"new"}},
+        {"op":"cad","command":"solid.cylinder","params":{"diameter":4,"height":12,"base":[0,0,-2],"operation":"new"}},
+        {"op":"cad","command":"solid.combine","params":{"target":"@step.4.created_bodies.0","tools":["@step.5.created_bodies.0"],"operation":"cut"}}
+    ]),json!([]));
+    let summary = ok("assistant.check",turns.clone());
+    assert_eq!(summary["after"],1);
+    assert!(sizes().is_empty());
+    ok("assistant.apply",turns);
+    assert_eq!(sizes().len(),1);
+    assert!((volume()-(3200.-32.*std::f64::consts::PI)).abs()<0.15);
+    assert_eq!(with(|b| b.session.undo.len()),1);
+    ok("assistant.undo",stamp());
+    assert!(sizes().is_empty());
+    assert!(with(|b| b.session.active_sketch.is_none()));
+}
+
+#[test]
+fn assistant_catalog_and_rejections() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    let listing=ok("assistant.catalog",json!({}));
+    let ids=listing["ids"].as_array().unwrap();
+    println!("Available assistant CAD commands = {}", ids.len());
+    assert!(ids.len()>220);
+    for id in ["solid.hole","solid.combine","solid.pattern.rectangular","solid.thread","solid.shell","sketch.finish","sketch.create","solid.move","surface.patch","sheet.flange","joint.create","parameters.add"] {
+        assert!(ids.contains(&json!(id)), "missing {id}");
+    }
+    let prior=stamp();
+    for (cmd,args) in [
+        ("doc.open",json!({"path":"model.sc"})), ("file.export",json!({})),("assistant.apply",json!({})),
+        ("engine.commands",json!({})), ("edit.undo",json!({})), ("script.run",json!({})),
+        ("timeline.redefine",json!({"feature":1,"command":"file.insert_step","params":{}})),
+        ("solid.box",json!({"length":2,"height":2,"width":2,"name":"@step.2.name"})),
+        ("solid.move",json!({"bodies":["@5.body"],"translate":[1,0,0]})),
+        ("sketch.create",json!({"plane":"XY"}))
+    ] {
+        let trial=plan(json!([
+            {"op":"sphere","diameter":3,"x":0,"y":0,"z":0},
+            {"op":"cad","command":cmd,"params":args}
+        ]),json!([]));
+        for c in ["assistant.check","assistant.apply"] {
+            assert_eq!(run(c,trial.clone())["ok"],false,"unsafe or incomplete proposal: {cmd}");
+            assert!(sizes().is_empty());
+            assert_eq!(stamp(),prior);
+        }
+    }
+}

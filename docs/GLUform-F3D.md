@@ -1,6 +1,6 @@
 # Fusion archive import for GLUform
 
-This branch adds offline solid import to the existing unified Android debug build. The package is `com.gluform.app.diagnostics.assistant` and the launcher label is **GLUform Assistant Test**. It can coexist with previous field builds.
+This branch adds offline solid import to the existing unified Android debug build. The package is `com.gluform.app.diagnostics.cadagent` and the launcher label is **GLUform CAD Agent**. It can coexist with previous field builds.
 
 ## Using it
 

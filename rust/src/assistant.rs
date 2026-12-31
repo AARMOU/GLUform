@@ -1,7 +1,7 @@
 //! GLUform mobile assistant. Only typed operations can reach the CAD engine.
 //! The UI resolves numbered targets from local picks. Provider text is never executable.
 use super::{Bridge, Session, Value, json, scene_of, with};
-use std::collections::HashSet;
+use super::cad_tools;
 use std::sync::Arc;
 
 const LABEL: &str = "GLUform assistant";
@@ -35,8 +35,8 @@ fn exact(v: &Value, keys: &[&str]) -> Checked<()> {
     }
 }
 
-// All dimensions are in mm. Do not accept expressions, raw command IDs or file paths.
-fn command(step: &Value, targets: &[Value], used: &mut HashSet<String>) -> Checked<(&'static str, Value)> {
+// Numeric shortcuts used for common edits. The command catalog handles full tools.
+fn command(step: &Value, targets: &[Value]) -> Checked<(&'static str, Value)> {
     let op = step["op"].as_str().ok_or(BAD)?;
     let xyz = || -> Checked<[f64; 3]> {
         Ok([number(step, "x", false)?, number(step, "y", false)?, number(step, "z", false)?])
@@ -64,12 +64,12 @@ fn command(step: &Value, targets: &[Value], used: &mut HashSet<String>) -> Check
         }
         _ => {}
     }
-    let id = step["target"].as_u64().filter(|n| (1..=8).contains(n)).ok_or(BAD)?;
+    let id = step["target"].as_u64().filter(|n| (1..=32).contains(n)).ok_or(BAD)?;
     let pick = targets.get(id as usize - 1).ok_or(BAD)?;
     let name = pick["body"].as_str().filter(|n| !n.is_empty() && n.len() <= 1024).ok_or(BAD)?;
     let kind = pick["kind"].as_str().ok_or(BAD)?;
-    if !matches!(kind, "body" | "face" | "edge") || !used.insert(name.to_owned()) {
-        return Err("Select each body only once per proposal.".into());
+    if !matches!(kind, "body" | "face" | "edge") {
+        return Err(BAD.into());
     }
     let point = || -> Checked<&Value> {
         let p = &pick["point"];
@@ -110,68 +110,113 @@ fn command(step: &Value, targets: &[Value], used: &mut HashSet<String>) -> Check
     }
 }
 
-fn evaluate(source: &Session, input: &Value) -> Checked<Session> {
-    check_design(source, input)?;
-    exact(input, &["uid", "revision", "targets", "steps"])?;
-    let targets = input["targets"].as_array().filter(|a| a.len() <= 8).ok_or(BAD)?;
-    let steps = input["steps"].as_array().filter(|a| (1..=6).contains(&a.len())).ok_or(BAD)?;
-    let mut used = HashSet::new();
-    let commands = steps.iter().map(|step| command(step, targets, &mut used)).collect::<Checked<Vec<_>>>()?;
-    if !used.is_empty() {
-        let world = source.world_state().map_err(|e| e.to_string())?;
-        for name in &used {
-            if !source.body_visible(name) || world.bodies.iter().filter(|b| &b.name == name).count() != 1 {
+fn picks<'a>(session: &Session, input: &'a Value) -> Checked<&'a Vec<Value>> {
+    check_design(session, input)?;
+    let targets = input["targets"].as_array().filter(|a| a.len() <= 32).ok_or(BAD)?;
+    if !targets.is_empty() {
+        let world = session.world_state().map_err(|e| e.to_string())?;
+        for target in targets {
+            let name = target["body"].as_str().ok_or(BAD)?;
+            if !session.body_visible(name) || world.bodies.iter().filter(|b| b.name == name).count() != 1 {
                 return Err(STALE.into());
             }
         }
     }
+    Ok(targets)
+}
+
+fn evaluate(source: &Session, input: &Value) -> Checked<(Session,Value)> {
+    exact(input, &["uid", "revision", "targets", "steps"])?;
+    let targets = picks(source, input)?;
+    let steps = input["steps"].as_array().filter(|a| (1..=cad_tools::LIMIT).contains(&a.len())).ok_or(BAD)?;
+    if input.to_string().len() > 196608 { return Err(BAD.into()); }
     let mut copy = source.scratch();
-    for (i, (id, args)) in commands.iter().enumerate() {
-        let old = copy.doc.clone();
-        let reply = copy.execute(id, args).map_err(|e| format!("Step {}: {e}", i + 1))?;
-        // A command may add an undoable feature that fails during model regeneration.
-        // Do not accept a new error, even if the command returned success.
-        if copy.model.results.iter().any(|r| r.error.is_some()
-            && !source.model.result(r.id).is_some_and(|before| before.error.is_some()))
-        {
-            return Err(format!("Step {} could not regenerate the solid.", i + 1));
+    let original_check = source.command_check();
+    copy.set_command_check(Some(Arc::new(move |id, params, session| {
+        if let Some(prior) = &original_check { prior(id,params,session)?; }
+        if matches!(id, "inspect.measure" | "model.faces" | "model.edges") { return Ok(()); }
+        cad_tools::guard(id,params)
+    })));
+    let mut replies = Vec::new();
+    let mut affected = std::collections::BTreeSet::new();
+    let mut removed = std::collections::BTreeSet::new();
+    let before = source.world_state().map_err(|e| e.to_string())?.bodies.len();
+    for (i, step) in steps.iter().enumerate() {
+        let ordinal = i+1;
+        let (id, args) = match step["op"].as_str() {
+            Some("cad") => cad_tools::plan_step(step, targets, &replies),
+            Some("bore") => cad_tools::bore(&copy, step, targets),
+            _ => command(step, targets),
+        }.map_err(|e| format!("Step {ordinal}: {e}"))?;
+        let reply = copy.execute(id,&args).map_err(|e| format!("Step {ordinal} ({id}): {e}"))?;
+        if reply["errors"].as_u64().unwrap_or(0) != 0 || reply["rolled_back"] == true {
+            return Err(format!("Step {ordinal} ({id}) could not be evaluated."));
         }
-        if Arc::ptr_eq(&old, &copy.doc) || copy.undo.len() != i + 1
-            || reply["errors"].as_u64().unwrap_or(0) != 0
-        {
-            return Err(format!("Step {} could not be applied as an undoable edit.", i + 1));
+        if copy.active_sketch.is_none() && copy.model.results.iter().any(|r| r.error.is_some()
+            && !source.model.result(r.id).is_some_and(|before| before.error.is_some())) {
+            return Err(format!("Step {ordinal} ({id}) could not regenerate the design."));
         }
+        for key in ["changed_bodies", "created_bodies", "removed_bodies"] {
+            for v in reply[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if key == "removed_bodies" { removed.insert(v.to_owned()); }
+                else { affected.insert(v.to_owned()); }
+            }
+        }
+        replies.push(reply);
     }
-    if !copy.undo.first().is_some_and(|u| Arc::ptr_eq(&u.doc, &source.doc)) {
-        return Err(STALE.into());
+    if copy.active_sketch.is_some() { return Err("End the sketch with sketch.finish.".into()); }
+    if Arc::ptr_eq(&source.doc, &copy.doc) || copy.undo.is_empty() {
+        return Err("The proposal made no undoable design change.".into());
     }
-    copy.world_state().map_err(|e| e.to_string())?;
-    copy.undo.truncate(1);
-    copy.undo[0].label = LABEL.into();
+    let after = copy.world_state().map_err(|e| e.to_string())?.bodies.len();
+    // Open/finish sketch can regroup native undo entries. Always restore the original
+    // document (including visibility and pending moves), independent of intermediate history.
+    copy.undo.clear();
+    copy.undo.push(solidcraft_engine::Snapshot {
+        label: LABEL.into(), doc:source.doc.clone(), active_sketch:source.active_sketch,
+        pending_moves:source.pending_moves.clone(), visibility:source.visibility.clone(),
+    });
+    copy.redo.clear();
     copy.unprime();
-    Ok(copy)
+    let summary = json!({"steps":steps.len(),"before":before,"after":after,
+        "affected":affected.iter().take(12).collect::<Vec<_>>(),"removed":removed.iter().take(12).collect::<Vec<_>>(),
+        "removed_count":removed.len()});
+    Ok((copy, summary))
 }
 
 pub(crate) fn run(b: &mut Bridge, cmd: &str, input: &Value) -> Checked<Value> {
-    if cmd == "assistant.undo" {
-        exact(input, &["uid", "revision"])?;
-        check_design(&b.session, input)?;
-        if !b.session.undo.last().is_some_and(|step| step.label == LABEL) {
-            return Err(STALE.into());
+    match cmd {
+        "assistant.catalog" => Ok(cad_tools::catalog()),
+        "assistant.geometry" => {
+            let selected = picks(&b.session, input)?;
+            let index = input["target"].as_u64().and_then(|n| n.checked_sub(1)).ok_or(BAD)?;
+            let name = selected.get(index as usize).and_then(|t| t["body"].as_str()).ok_or(BAD)?;
+            let kind = input["kind"].as_str().ok_or(BAD)?;
+            let offset = input["offset"].as_u64().filter(|n| *n <= 1_000_000).ok_or(BAD)?;
+            cad_tools::geometry(&b.session,name,kind,offset as usize)
         }
-        return b.session.execute("edit.undo", &json!({})).map_err(|e| e.to_string());
+        "assistant.undo" => {
+            exact(input, &["uid","revision"])?;
+            check_design(&b.session,input)?;
+            if !b.session.undo.last().is_some_and(|step| step.label == LABEL) {
+                return Err(STALE.into());
+            }
+            b.session.execute("edit.undo",&json!({})).map_err(|e| e.to_string())
+        }
+        "assistant.check" | "assistant.apply" => {
+            let (evaluated, summary) = evaluate(&b.session,input)?;
+            if cmd == "assistant.apply" { b.session.accept_computed(evaluated); }
+            Ok(summary)
+        }
+        _ => Err(BAD.into())
     }
-    if cmd != "assistant.apply" { return Err(BAD.into()); }
-    let evaluated = evaluate(&b.session, input)?;
-    b.session.accept_computed(evaluated);
-    Ok(json!({"steps":input["steps"].as_array().map_or(0, Vec::len)}))
 }
 
 /// Preview meshes belong to an isolated bridge. Never replace the live ray-picking table.
 pub fn preview(payload: &str) -> Checked<Vec<u8>> {
     let input = serde_json::from_str(payload).map_err(|_| BAD)?;
     with(|b| {
-        let mut staged = Bridge { session: evaluate(&b.session, &input)?, pick: Vec::new() };
+        let mut staged = Bridge { session: evaluate(&b.session, &input)?.0, pick: Vec::new() };
         Ok(scene_of(&mut staged))
     })
 }

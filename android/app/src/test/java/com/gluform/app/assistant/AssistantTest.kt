@@ -2,6 +2,7 @@ package com.gluform.app.assistant
 
 import com.gluform.app.engine.BodyMesh
 import com.gluform.app.engine.Scene
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -58,11 +59,120 @@ class AssistantTest {
             """{"op":"sphere","diameter":-3,"x":0,"y":0,"z":0}"""
         )) rejected { CadTools.validate(steps(bad), context) }
         rejected { CadTools.validate(steps(pull).put("uid", 42), context) }
-        rejected { CadTools.validate(steps(pull, pull), context) }
+        assertEquals(2, CadTools.validate(steps(pull, pull), context).descriptions.size)
         rejected { CadTools.validate(steps(), context) }
         val box = """{"op":"box","length":4,"width":3,"height":1,"x":0,"y":0,"z":0}"""
-        assertEquals(6, CadTools.validate(steps(*Array(6) { box }), context).descriptions.size)
-        rejected { CadTools.validate(steps(*Array(7) { box }), context) }
+        assertEquals(48, CadTools.validate(steps(*Array(48) { box }), context).descriptions.size)
+        rejected { CadTools.validate(steps(*Array(49) { box }), context) }
+    }
+
+    private val book = CommandBook(
+        listOf(JSONObject("""{"id":"solid.hole","label":"Hole","params":"position, diameter, targets"}"""),
+            JSONObject("""{"id":"doc.open","label":"Open","params":"path"}""")),
+        JSONArray(listOf("solid.hole","missing")))
+    private val drill = """{"op":"bore","target":1,"axis":"Z","diameter":3}"""
+    private val lookup = """{"commands":["solid.hole"],"geometry":"measure","target":1}"""
+    private val hole = """{"op":"cad","command":"solid.hole","params":{"targets":["@1.body"],"position":"@1.point","diameter":3}}"""
+
+    @Test fun catalogAndStepReferencesAreCheckedLocally() {
+        assertEquals(1, book.size)
+        assertEquals("solid.hole", book.index)
+        val proposal = CadTools.validate(steps(drill,hole),context,book)
+        assertTrue(proposal.descriptions.first().contains("Ø3 mm"))
+        assertTrue(proposal.descriptions.last().contains("solid.hole"))
+        val later = hole.replace("@1.body","@step.1.created_bodies.0")
+        assertEquals(2, CadTools.validate(steps(hole,later),context,book).descriptions.size)
+        for (bad in listOf(later, hole.replace("solid.hole","doc.open"), hole.replace("@1.body","@2.body"),
+            hole.replace("@1.point","@1.secret"), drill.replace("Z","Q"),drill.replace(":3",":0"))) {
+            rejected { CadTools.validate(steps(bad),context,book) }
+        }
+        rejected { Lookup.parse(JSONObject(lookup),context.copy(shareSelection=false)) }
+        rejected { Lookup.parse(JSONObject(lookup).put("target",2),context) }
+        rejected { Lookup.parse(JSONObject(lookup).put("geometry","doc.open"),context) }
+    }
+
+    @Test fun allProtocolsExposeAndParseLookupOnlyWhenEnabled() {
+        val args = JSONObject(lookup)
+        val call = JSONObject().put("name",CommandBook.LOOKUP).put("arguments",args.toString())
+        val chat = JSONObject("""{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[]}}]}""")
+        chat.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getJSONArray("tool_calls")
+            .put(JSONObject().put("type","function").put("function",call))
+        val responses = JSONObject().put("status","completed").put("output",
+            JSONArray().put(JSONObject(call.toString()).put("type","function_call")))
+        val messages = JSONObject().put("stop_reason","tool_use").put("content",JSONArray().put(
+            JSONObject().put("type","tool_use").put("name",CommandBook.LOOKUP).put("input",args)))
+        for ((format,fixture) in listOf(Protocol.CHAT to chat, Protocol.RESPONSES to responses,Protocol.MESSAGES to messages)) {
+            val provider = Provider(format,"https://example.org/model","m","")
+            fun request(read: Boolean, more: Boolean) = ModelApi.request(provider,emptyList(),"drill",
+                JSONObject(),emptyList(),read,book,more)
+            val req = request(false,true)
+            assertTrue(req.toString().contains("solid.hole"))
+            assertFalse(req.toString().contains("doc.open"))
+            assertEquals(2,req.getJSONArray("tools").length())
+            assertEquals(1,request(false,false).getJSONArray("tools").length())
+            assertFalse(request(true,true).has("tools"))
+            val reply = ModelApi.response(format,fixture,false)
+            assertNull(reply.edits)
+            assertEquals("measure", Lookup.parse(checkNotNull(reply.lookup),context).kind)
+            rejected { ModelApi.response(format,fixture,true) }
+        }
+    }
+
+    @Test fun lookupThenFailedTrialThenCorrectedPlanNeverApplies() {
+        runBlocking {
+            val commands = mutableListOf<String>()
+            val turn = CadTurn(context,book,false,true,{true},{ cmd,payload ->
+                commands.add(cmd)
+                assertTrue(payload.contains(face.body))
+                when(commands.size) {
+                    1 -> JSONObject("""{"ok":true,"result":{"volume_mm3":196}}""")
+                    2 -> JSONObject("""{"ok":false,"error":"Step 1 failed private-body"}""")
+                    else -> JSONObject("""{"ok":true,"result":{"before":1,"after":1}}""")
+                }
+            },{})
+            val outcome = turn.run(JSONObject()) { round,more,data ->
+                assertTrue(more)
+                assertFalse(data.toString().contains(face.body))
+                when(round) {
+                    1 -> Reply("",lookup=JSONObject(lookup))
+                    2 -> {
+                        assertTrue(data.toString().contains("volume_mm3"))
+                        assertTrue(data.toString().contains("position, diameter"))
+                        Reply("",edits=steps(hole))
+                    }
+                    else -> {
+                        assertEquals(1,data.getJSONObject("retry").getInt("failed_step"))
+                        Reply("",edits=steps(drill))
+                    }
+                }
+            }
+            assertEquals(listOf("assistant.geometry","assistant.check","assistant.check"),commands)
+            assertEquals(3,outcome.calls)
+            assertTrue(checkNotNull(outcome.proposal).effect.contains("1 → 1"))
+        }
+    }
+
+    @Test fun staleRequestsReadOnlyAndRequestBudgetsStopTheLoop() {
+        for ((read,multi,stale,budget) in listOf(
+            listOf(0,1,0,4),listOf(0,0,0,1),listOf(1,1,0,1),listOf(0,1,1,1))) {
+            var calls = 0
+            var checks = 0
+            val turn = CadTurn(context,book,read==1,multi==1,{ stale==0 || calls==0 },{cmd,_ ->
+                assertEquals("assistant.check",cmd)
+                checks++
+                JSONObject().put("ok",false)
+            },{})
+            assertThrows(RequestFailure::class.java) {
+                runBlocking {
+                    turn.run(JSONObject()) { _,_,_ ->
+                        calls++
+                        Reply("",edits=steps(drill))
+                    }
+                }
+            }
+            assertEquals(budget,calls)
+            assertEquals(if(read==1 || stale==1) 0 else budget,checks)
+        }
     }
 
     @Test fun onlyFullHttpsEndpointsAreAllowed() {

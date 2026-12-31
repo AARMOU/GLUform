@@ -1,6 +1,6 @@
 # GLUform Assistant for Android
 
-This source update targets the F3D branch at `6935ad8a39aee357fee297baf0f6caa87787d4a3`. It adapts the direct API workflow in the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). The Android and native changes need a build and device testing before use.
+The **GLUform CAD Agent** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). This build installs beside GLUform Assistant Test. Save the design as a new `.sc` file from the old app, open the copy here, and set up the model again. The apps have separate storage and settings.
 
 ## Connect a model
 
@@ -19,13 +19,25 @@ Use a model with native tool calling for edits. Use a vision-capable model for p
 
 ## Work on a part
 
-1. Open a design, finish any open sketch or tool, and tap **AI**. Pick **Face**, **Body**, **Edge** or **Auto**, then tap the model. Choose **Clear** to start a new selection.
+1. Open a design, finish any open sketch or tool, and tap **AI**. With **Picks** on, one visible body and no selection, **Only body** automatically references that body as #1. With multiple bodies, choose **Face**, **Body**, **Edge** or **Auto**, then tap the model. Choose **Clear** to start a new selection.
 2. For a face try “Raise this face by 2 mm”. For a body try “Make a copy 40 mm along X”. For a new design try “Make a 40 × 30 × 5 mm box centered at the origin”.
 3. Check the numbered picks and sharing controls before **Send**. **Read only** omits the editing tool and rejects returned tool calls. **Stop** cancels local processing of a request. An already sent request may still be processed or billed by the provider.
 4. Review the operations and dimensions generated locally from the proposal. **Preview** computes a disposable model. Rotate, pan, pinch to zoom or double tap to fit. **Decline** leaves the design alone. **Apply** evaluates the approved steps together and commits only if every step succeeds. A changed design or selection invalidates a pending edit.
 5. Use **Undo** to revert an approved group in one action. After a later edit, use the normal design history. Save imported Fusion geometry as a new `.sc` design. The source `.f3d` stays untouched.
 
-A message can create boxes, cylinders and spheres, press or pull faces, move, copy or scale bodies, and fillet or chamfer edges. A request can contain up to eight picks and six changes, with one change per existing body. The model cannot invent a body identifier. All dimensions use millimeters. The full Fusion feature timeline is unavailable.
+### Try these requests
+
+- On a cylinder 5 mm in diameter and 10 mm tall along Z, ask “Drill a centered 3 mm through-hole along Z.” The bore uses the body's bounding box center and one of the world axes. Its expected wall thickness is 1 mm. Use a specific point and direction for an off-center hole or a rotated cylinder.
+- Select a part first and its cutting tool second, then ask “Subtract body 2 from body 1.” Review the targets and tool removal.
+- Starting empty, ask “Sketch a centered 20 mm square on XY, extrude it 8 mm, and drill a centered 4 mm through-hole along Z.”
+
+### Available tools
+
+The app intersects the native design command policy with the current engine registry. It shows the count in a new chat. The catalog covers sketches and constraints, booleans, holes, extrusions, revolves, fillets, patterns, transforms, surfaces, sheet metal, components, joints, parameters and timeline edits. Support depends on the individual command, geometry, engine and model. Imported Fusion bodies do not restore the original Fusion feature timeline.
+
+Each proposal can use up to 32 picks and 48 operations. A later step can use a previous step's result. The model can look up command parameters and request measurements or a page of up to 24 faces or edges for a shared pick. Commands use numbered references such as `@1.body`, `@1.point`, `@1.normal` and `@step.1.sketch`. Native parameters and references are checked locally. Trials run on a copy. Review the entire proposal, including which parts are affected. A successful trial means the engine accepted the steps. Verify that the dimensions, location and resulting shape meet your intent.
+
+The assistant cannot run scripts, operate the phone, choose files, export or send designs, change credentials or control the application's history. File operations and the final approval stay with you. Finish a sketch in progress before starting an AI request. An AI plan that opens a sketch must finish it within the proposal.
 
 ## Data sent on Send
 
@@ -33,14 +45,15 @@ A message can create boxes, cylinders and spheres, press or pull faces, move, co
 | --- | --- |
 | Prompt | Your request, current model ID, system instructions and tool definitions when editing is enabled |
 | Chat history, initially on | Up to six recent text exchanges and edit outcomes. Previous images are excluded. Text can contain details from earlier attachments. |
-| Picks, initially on | Numbered selections, mesh sizes and applicable hit points and normals. Internal body names remain local. |
-| Dimensions, initially off | Visible scene bounds, counts and bounds of any shared bodies. Mesh estimates can differ from exact geometry. |
+| Picks, initially on | Numbered selections including the sole visible body when there is no explicit pick. Shares mesh sizes, applicable hit points and normals. Tool lookups can also share numeric geometry and measurements for those parts. |
+| Dimensions, initially off | Visible bounds and counts, bounds of shared bodies and recent sketch and timeline IDs, types and numeric details. Read only can include measurements of a single shared part. Mesh estimates can differ from exact geometry. |
+| Tool lookups, initially on | Up to four billable requests to the chosen provider for a single Send. A follow-up can repeat the original inputs, including images, with command help, geometry, or a failed proposal and a correction request. Turn this off for one request. |
 | View, initially off | A JPEG of the CAD surface for this turn |
 | Photo, initially empty | A selected PNG, JPEG or WebP of up to 16 MiB, resized and re-encoded as JPEG |
 
 The original CAD file, native command log and file paths are excluded from automatically generated context. Review anything you type or attach. Provider retention and billing depend on that service. The chat keeps up to 48 entries in memory and clears on a new document, a connection change or **New chat**. Hiding the panel keeps the conversation and any pending review.
 
-## Verification after the build hold
+## Verification
 
 - Run the Android JVM suite including `AssistantTest` and `FusionInputTest`, the native library tests and the Fusion integration suite. Use the fixtures in [GLUform-F3D.md](GLUform-F3D.md).
 - On the Fold, test both displays, rotation, the keyboard, chat visibility, preview dismissal and cancellation during a request. Verify provider changes and the optional saved-key round trip without logging secrets.

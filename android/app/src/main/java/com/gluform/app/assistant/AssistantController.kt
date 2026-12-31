@@ -20,7 +20,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 internal data class ChatEntry(val question: String, val answer: String, val result: String = "",
-                              val usedImage: Boolean = false, val outcome: String = "")
+                              val usedImage: Boolean = false, val outcome: String = "", val calls: Int = 1)
 
 /** Main-thread state. Each document and provider gets its own ephemeral conversation. */
 internal class AssistantController(context: Context, private val scope: CoroutineScope) {
@@ -49,6 +49,8 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     var shareSelection by mutableStateOf(true)
     var shareView by mutableStateOf(false)
     var readOnly by mutableStateOf(false)
+    var allowFollowups by mutableStateOf(true)
+    val automatic get() = shareSelection && Cad.selection.isEmpty() && Cad.scene.bodies.size == 1
     var historyEnabled by mutableStateOf(true)
     var status by mutableStateOf("")
         private set
@@ -61,7 +63,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     val canStop get() = working && job != null
     val canUseDesign get() = uid >= 0L && uid == Cad.design.uid && Cad.busy == 0 && Cad.sketch == null && Cad.form == null
     val canSend get() = provider != null && !settingsBusy && !working && pending == null &&
-        draft.isNotBlank() && canUseDesign && (!shareSelection || Cad.selection.size <= 8)
+        draft.isNotBlank() && canUseDesign && (!shareSelection || Cad.selection.size <= CommandBook.PICKS)
 
     fun show() {
         visible = true
@@ -154,7 +156,10 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         }
     }
 
-    private fun targets() = Cad.selection.map { Target(it) }
+    private fun targets(): List<Target> {
+        if (automatic) return listOf(Target("body", Cad.scene.bodies.single().name, -1, emptyList(), null))
+        return Cad.selection.map { Target(it) }
+    }
     private fun current(context: RequestContext) = context.isCurrent(Cad.design, targets())
     fun fresh(p: Proposal) = current(p.context) && canUseDesign && !working
 
@@ -162,8 +167,11 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         val service = provider ?: return
         if (!canSend) return
         val question = draft.trim()
-        val info = RequestContext(Cad.design, if (shareSelection) targets() else emptyList(), shareSummary, shareSelection)
+        val info = RequestContext(Cad.design, if (shareSelection) targets() else emptyList(), shareSummary, shareSelection, automatic)
         val scene = Cad.scene
+        val multi = allowFollowups
+        val book = Cad.book
+        val document = Cad.doc
         val sketches = Cad.doc.optJSONArray("sketches")?.length() ?: 0
         val features = Cad.doc.optJSONArray("timeline")?.length() ?: 0
         val read = readOnly
@@ -182,24 +190,47 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                 val pictures = mutableListOf<String>()
                 if (includeView) pictures.add(Attachments.view(checkNotNull(Cad.viewport)))
                 if (image != null) pictures.add(image)
-                val body = withContext(Dispatchers.Default) {
-                    ModelApi.request(service, past, question, info.providerContext(scene, sketches, features), pictures, read)
+                val context = withContext(Dispatchers.Default) {
+                    val data = info.providerContext(scene, sketches, features)
+                    if (info.shareSummary) {
+                        for (name in listOf("timeline","sketches")) {
+                            val source = document.optJSONArray(name) ?: continue
+                            val recent = org.json.JSONArray()
+                            for (i in maxOf(0,source.length()-50) until source.length()) {
+                                val item = source.optJSONObject(i) ?: continue
+                                val brief = JSONObject()
+                                for (key in listOf("id","type","suppressed","profiles","curves","dof")) {
+                                    val value = item.opt(key)
+                                    if (value is Number || value is Boolean || (key == "type" && value is String)) {
+                                        brief.put(key,value)
+                                    }
+                                }
+                                recent.put(brief)
+                            }
+                            data.put(name,recent)
+                        }
+                    }
+                    data
                 }
-                if (!current(info) || !canUseDesign) throw RequestFailure("The model or picks changed. Send again.")
-                status = "Waiting for ${service.uri.host}…"
-                val reply = withTimeout(120_000L) {
-                    withContext(Dispatchers.IO) { call.send(service, body, read) }
-                }
-                if (id != serial || !isActive || info.stamp.uid != Cad.design.uid) return@launch
-                val proposal = reply.edits?.let { edits ->
-                    try { CadTools.validate(edits, info) } catch (_: Exception) {
-                        throw RequestFailure("Rejected an invalid or unsupported edit. Check the picks and ask for one change per body.")
+                val turn = CadTurn(info,book,read,multi,
+                    valid = { id == serial && isActive && current(info) && canUseDesign },
+                    native = { command, payload -> Cad.assistantQuery(command, payload) },
+                    progress = { if (id == serial) status = it })
+                val outcome = withTimeout(240_000L) {
+                    turn.run(context) { round, more, input ->
+                        status = "Request $round · ${service.uri.host}…"
+                        val body = withContext(Dispatchers.Default) {
+                            ModelApi.request(service,past,question,input,pictures,read,book,more)
+                        }
+                        if (id != serial || !current(info) || !canUseDesign) throw RequestFailure("The model or picks changed. Send again.")
+                        withContext(Dispatchers.IO) { call.send(service,body,read) }
                     }
                 }
-                if (!current(info)) throw RequestFailure("The design or selection changed. Send again with the current picks.")
+                if (id != serial || !isActive || !current(info)) return@launch
+                val proposal = outcome.proposal
                 if (entries.size >= 48) entries.removeAt(0)
                 pending = proposal
-                entries.add(ChatEntry(question, reply.answer, usedImage = pictures.isNotEmpty()))
+                entries.add(ChatEntry(question, outcome.answer, usedImage = pictures.isNotEmpty(), calls = outcome.calls))
                 draft = ""
                 photo = null
                 shareView = false
@@ -264,7 +295,8 @@ internal class AssistantController(context: Context, private val scope: Coroutin
             pending = null
             status = ""
             Cad.selection.clear()
-            if (steps.getJSONObject(0).getString("op") in setOf("box", "cylinder", "sphere")) Cad.fit() else Cad.push()
+            if (r.optInt("after") > r.optInt("before") || Cad.scene.bodies.isEmpty() ||
+                steps.getJSONObject(0).getString("op") in setOf("box", "cylinder", "sphere")) Cad.fit() else Cad.push()
         }
     }
 

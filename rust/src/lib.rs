@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod jni_glue;
 pub mod assistant;
+mod cad_tools;
 mod fusion;
 
 type Mesh = solidcraft_engine::geom::Mesh;
@@ -40,7 +41,7 @@ pub fn execute(cmd: &str, params: &str) -> String {
         Err(e) => return json!({"ok": false, "error": format!("bad parameters: {e}")}).to_string(),
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value, String> {
-        if matches!(cmd, "assistant.apply" | "assistant.undo") {
+        if cmd.starts_with("assistant.") {
             return with(|b| assistant::run(b, cmd, &params));
         }
         let part = fusion::prepare(cmd, &mut params)?;

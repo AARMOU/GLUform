@@ -128,14 +128,14 @@ jobs:
         working-directory: android
         run: |
           gradle --no-daemon :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-Assistant-arm64.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-CAD-Agent-arm64.apk
           cd ..
-          apk=GLUform-Assistant-arm64.apk
+          apk=GLUform-CAD-Agent-arm64.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --verbose --print-certs "$apk"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
-          grep -F "package: name='com.gluform.app.diagnostics.assistant'" "$RUNNER_TEMP/badging"
-          grep -F "application-label:'GLUform Assistant Test'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.gluform.app.diagnostics.cadagent'" "$RUNNER_TEMP/badging"
+          grep -F "application-label:'GLUform CAD Agent'" "$RUNNER_TEMP/badging"
           unzip -p "$apk" lib/arm64-v8a/libcadbridge.so > "$RUNNER_TEMP/packaged.so"
           readelf -h "$RUNNER_TEMP/packaged.so" | grep 'AArch64'
           readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep Java_com_gluform
@@ -145,7 +145,7 @@ jobs:
       - name: Upload verified GLUform debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: GLUform-Assistant-arm64
-          path: GLUform-Assistant-arm64.apk
+          name: GLUform-CAD-Agent-arm64
+          path: GLUform-CAD-Agent-arm64.apk
           if-no-files-found: error
           retention-days: 14

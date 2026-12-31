@@ -83,6 +83,7 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                             }
                         }
                         if (e.answer.isNotBlank()) SelectionContainer { Text(e.answer, fontSize = 14.sp) }
+                        if (e.calls > 1) Text("${e.calls} provider requests", fontSize = 11.sp)
                         if (e.result.isNotBlank()) Text(e.result, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
                     }
                 }
@@ -90,16 +91,17 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (plan != null) {
                             Text("Review changes", fontWeight = FontWeight.Bold)
+                            Text(plan.effect, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
                             plan.descriptions.forEachIndexed { i, s -> Text("${i + 1}. $s", fontSize = 14.sp) }
                             if (!a.working && !a.fresh(plan)) Text("Design or selection changed. Decline and send a new request.",
                                 color = MaterialTheme.colorScheme.error)
                         } else if (service == null) {
                             Text("Open Settings to choose your model and HTTPS endpoint.")
                         } else if (a.entries.isEmpty() && !a.working) {
-                            Text("Choose a pick mode, then tap the model. You can also create a solid from dimensions.",
+                            Text("${Cad.book.size} CAD commands · Pick parts in the view or describe what to make.",
                                 fontSize = 13.sp)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for (s in listOf("Raise this face 2 mm", "Make a 40 × 30 × 5 mm box", "Move this body 5 mm along X")) {
+                                for (s in listOf("Drill a centered 3 mm through-hole along Z", "Raise this face 2 mm", "Make a 40 × 30 × 5 mm box", "Subtract body 2 from body 1")) {
                                     AssistChip(onClick = { a.draft = s }, label = { Text(s) })
                                 }
                             }
@@ -107,9 +109,11 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                         if (!a.canUseDesign && !a.working) Text(
                             if (Cad.form != null || Cad.sketch != null) "Hide AI and finish or cancel the open tool first."
                             else "Waiting for the design to finish loading.", fontSize = 13.sp)
-                        if (picks.size > 8 && a.shareSelection) Text("Share up to eight picks. Clear some or turn off Picks.", fontSize = 13.sp)
+                        if (picks.size > CommandBook.PICKS && a.shareSelection) Text("Share up to 32 picks. Clear some or turn off Picks.", fontSize = 13.sp)
+                        if (a.automatic && plan == null && !a.working) Text(
+                            "#1 · Only visible body · ${Cad.scene.bodies.single().name.take(50)}", fontSize = 12.sp)
                         if (picks.isNotEmpty() && a.shareSelection && plan == null) {
-                            Text(picks.take(8).mapIndexed { i, p -> "#${i + 1} ${p.label}" }.joinToString("   "), fontSize = 12.sp)
+                            Text(picks.take(CommandBook.PICKS).mapIndexed { i, p -> "#${i + 1} ${p.label}" }.joinToString("   "), fontSize = 12.sp)
                         }
                         if (a.status.isNotBlank()) Text(a.status, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
                     }
@@ -135,7 +139,7 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                     TextButton(onClick = { Cad.selection.clear(); Cad.push() }, enabled = enabled && picks.isNotEmpty()) { Text("Clear") }
                 }
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(a.shareSelection, { a.shareSelection = !a.shareSelection }, label = { Text("Picks (${picks.size})") }, enabled = enabled)
+                    FilterChip(a.shareSelection, { a.shareSelection = !a.shareSelection }, label = { Text(if (a.automatic) "Only body" else "Picks (${picks.size})") }, enabled = enabled)
                     FilterChip(a.readOnly, { a.readOnly = !a.readOnly }, label = { Text("Read only") }, enabled = enabled)
                     FilterChip(a.shareSummary, { a.shareSummary = !a.shareSummary }, label = { Text("Dimensions") }, enabled = enabled)
                     FilterChip(a.shareView, { a.shareView = !a.shareView }, label = { Text("View") }, enabled = enabled)
@@ -144,6 +148,8 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                         photo.launch("image/*")
                     } },
                         label = { Text(if (a.hasPhoto) "Remove photo" else "+ Photo") }, enabled = enabled)
+                    FilterChip(a.allowFollowups, { a.allowFollowups = !a.allowFollowups },
+                        label = { Text("Tool lookups") }, enabled = enabled)
                     FilterChip(a.historyEnabled, { a.historyEnabled = !a.historyEnabled }, label = { Text("Chat history") }, enabled = enabled)
                 }
                 Row(Modifier.fillMaxWidth().padding(bottom = 6.dp),
@@ -202,7 +208,8 @@ private fun Settings(a: AssistantController) {
                     Text("Remember on this device", fontSize = 14.sp)
                 }
                 Text("Send shares your prompt, up to six prior exchanges when enabled, and checked attachments. Picks share geometry and approximate dimensions. View shares the 3D canvas. Original CAD files stay on the phone. Only Apply changes the design.", fontSize = 13.sp)
-                Text("Changing or removing a connection clears this chat.", fontSize = 12.sp)
+                Text("With Picks on, a single visible body is shared automatically when nothing is picked. The model can request measurements and face or edge geometry for shared parts. Turn off Picks to withhold them.", fontSize = 12.sp)
+                Text("Tool lookups allow up to four billable requests per Send for command help, measurements and corrections. Turn off Tool lookups for a single request. Changing connections clears this chat.", fontSize = 12.sp)
                 if (a.settingsError.isNotBlank()) Text(a.settingsError, color = MaterialTheme.colorScheme.error)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(onClick = {

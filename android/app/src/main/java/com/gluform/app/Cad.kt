@@ -9,6 +9,9 @@ import androidx.compose.runtime.setValue
 import com.gluform.app.engine.Native
 import com.gluform.app.engine.Scene
 import com.gluform.app.assistant.DesignStamp
+import com.gluform.app.assistant.CommandBook
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
 import com.gluform.app.gl.Camera
 import com.gluform.app.gl.FaceRef
 import com.gluform.app.gl.Overlay
@@ -90,14 +93,21 @@ object Cad : ViewportHost {
 
     // ---------- engine ----------
 
+    internal var book by mutableStateOf(CommandBook.EMPTY)
+        private set
+
     fun start() {
         Diagnostics.event("engine.start", "initial command list requested")
         engine.execute {
             val cmds = runCatching { JSONObject(Native.execute("engine.commands", "{}")).getJSONArray("result") }.getOrNull()
             val list = ArrayList<JSONObject>()
             if (cmds != null) for (i in 0 until cmds.length()) list.add(cmds.getJSONObject(i))
+            val catalog = runCatching {
+                val ids = JSONObject(Native.execute("assistant.catalog", "{}")).getJSONObject("result").getJSONArray("ids")
+                CommandBook(list, ids)
+            }.getOrDefault(CommandBook.EMPTY)
             val snap = snapshot()
-            main.post { commands = list; apply(snap) }
+            main.post { commands = list; book = catalog; apply(snap) }
         }
     }
 
@@ -244,12 +254,26 @@ object Cad : ViewportHost {
 
     private fun tidy(e: String) = e.removePrefix("invalid parameters for ").replace(Regex("^`[a-z_.0-9]+`: "), "").replaceFirstChar { it.uppercase() }
 
+    /** Read or simulate on the same queue as edits. No snapshot, history or live pick changes. */
+    internal suspend fun assistantQuery(cmd: String, payload: String): JSONObject {
+        require(cmd == "assistant.check" || cmd == "assistant.geometry")
+        return suspendCancellableCoroutine { waiter ->
+            engine.execute {
+                if (waiter.isActive) {
+                    val reply = runCatching { JSONObject(Native.execute(cmd, payload)) }
+                        .getOrElse { JSONObject().put("ok", false) }
+                    if (waiter.isActive) waiter.resume(reply)
+                }
+            }
+        }
+    }
+
     /** Render a temporary model on the engine queue without replacing the live design or its picks. */
     internal fun previewAssistant(payload: String, then: (Scene?) -> Unit) {
         busy++
         engine.execute {
             val result = runCatching { Native.assistantPreview(payload)?.let { Scene.parse(it) } }.getOrNull()
-            main.post { busy--; then(result?.takeIf { it.bodies.isNotEmpty() }) }
+            main.post { busy--; then(result?.takeIf { it.bodies.isNotEmpty() || it.sketches.isNotEmpty() }) }
         }
     }
 
