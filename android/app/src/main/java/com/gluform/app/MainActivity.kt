@@ -14,12 +14,12 @@ import org.json.JSONObject
 import java.io.File
 
 class MainActivity : ComponentActivity(), FileOps {
-    private var pending: ((Uri) -> Unit)? = null
+    private var pending: PickerJob? = null
     private var saveUri: Uri? = null
     private val prefs by lazy { getSharedPreferences("gluform", MODE_PRIVATE) }
 
-    private val opener = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) pending?.invoke(u); pending = null }
-    private val creator = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { u -> if (u != null) pending?.invoke(u); pending = null }
+    private val opener = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u -> picked(u) }
+    private val creator = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { u -> picked(u) }
     private val diagnosticsExporter = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri != null) Diagnostics.export(contentResolver, uri) { _, message -> Cad.message = message }
     }
@@ -28,10 +28,13 @@ class MainActivity : ComponentActivity(), FileOps {
         super.onCreate(b)
         Diagnostics.init(this)
         Diagnostics.event("activity.create", "savedState=" + (b != null) + " initial=" + !started + " display=" + resources.displayMetrics.widthPixels + "x" + resources.displayMetrics.heightPixels)
-        if (b == null && !started) {
+        pending = PickerJob.unpack(b?.getStringArrayList("picker"))
+        // Android can end the process while another screen is in front, then rebuild this
+        // activity with saved state. The engine is new, so the last design must be restored.
+        if (!started) {
             started = true
             Cad.start()
-            val incoming = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data
+            val incoming = intent?.takeIf { b == null && it.action == Intent.ACTION_VIEW }?.data
             if (incoming != null) openUri(incoming, insert = false)
             else restoreAutosave()
         }
@@ -170,7 +173,7 @@ class MainActivity : ComponentActivity(), FileOps {
         }
         val fusion = ext == "f3d"
         // A user-selected document takes precedence over pending background recovery callbacks.
-        val openRequest = if (!insert) manualOpenGate.begin() else null
+        val openRequest = if (!insert) manualOpenGate.begin(resumable = autosaveRecovery == null) else null
         if (!insert) {
             // A failed manual open must not autosave an unknown native document state.
             autosaveGeneration.next() // invalidate any pending background save completion
@@ -195,6 +198,7 @@ class MainActivity : ComponentActivity(), FileOps {
                     } else i.copyTo(o)
                 }
             } ?: return@onEngine "Could not read the selected document"
+            DocumentTransfer.problem(f)?.let { return@onEngine it }
             if (fusion && f.length() > 32 * FusionInput.MIB) {
                 val memory = android.app.ActivityManager.MemoryInfo()
                 getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
@@ -207,8 +211,10 @@ class MainActivity : ComponentActivity(), FileOps {
             if (!insert && !manualOpenGate.isPending(openRequest!!)) { progress(null); stage?.delete(); return@onEngine }
             if (err != null) {
                 progress(null)
-                stage?.delete()
-                Cad.message = if (fusion && !insert) FusionInput.failedOpen(err) else err
+                f.delete()
+                // The engine never saw this file, so the open design can keep autosaving.
+                val resumed = openRequest != null && manualOpenGate.abandoned(openRequest)
+                Cad.message = if (fusion && !insert && !resumed) FusionInput.failedOpen(err) else err
                 return@onEngine
             }
             val cmd = FusionInput.command(ext, insert)
@@ -245,24 +251,102 @@ class MainActivity : ComponentActivity(), FileOps {
         }
     }
 
-    private fun writeOut(cmd: String, params: JSONObject, file: File, to: Uri, done: String, saved: Boolean) {
+    /** Copies a finished local file to [to] and checks it. Reports one clear outcome. */
+    private fun deliver(file: File, to: Uri, done: String, created: Boolean, then: (Boolean) -> Unit) {
+        var result: DocumentTransfer.Result? = null
+        Cad.onEngine({
+            result = DocumentTransfer.send(file, { contentResolver.openOutputStream(to, "wt") }, { contentResolver.openInputStream(to) })
+            null
+        }, refresh = false) { err ->
+            Diagnostics.event("file.deliver", "bytes=" + file.length() + " result=" + (result?.name ?: "FAILED"))
+            if (err != null && created) removeEmpty(to)
+            Cad.message = err ?: "$done (${(file.length() + 1023) / 1024} KB)" +
+                if (result == DocumentTransfer.Result.UNVERIFIED) ". This location could not be checked, so reopen the file before relying on it." else ""
+            then(err == null)
+        }
+    }
+
+    /** The picker creates an empty file first. Remove it if nothing was written, never anything else. */
+    private fun removeEmpty(uri: Uri) {
+        runCatching {
+            val size = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+            if (size == 0L) android.provider.DocumentsContract.deleteDocument(contentResolver, uri)
+        }
+    }
+
+    /** Saves under the chosen file's name. [backup] was written before the picker opened. */
+    private fun writeDesign(to: Uri, backup: File?) {
+        fun finish(file: File) = deliver(file, to, "Saved", created = backup != null) { ok ->
+            if (ok) {
+                saveUri = to
+                prefs.edit().putString("saveUri", to.toString()).apply()
+                Cad.markSaved()
+            }
+            backup?.delete()
+        }
+        val file = File(filesDir, "work/${name(to).removeSuffix(".sc")}.sc")
         file.parentFile?.mkdirs()
-        Cad.exec(cmd, params.put("path", file.absolutePath)) { r ->
-            if (r == null) return@exec
-            Cad.onEngine({
-                contentResolver.openOutputStream(to, "wt")?.use { o -> file.inputStream().use { it.copyTo(o) } } ?: return@onEngine "Could not write to that location"
-                null
-            }) { err ->
-                Cad.message = err ?: "$done (${(file.length() + 1023) / 1024} KB)"
-                if (err == null && saved) Cad.markSaved()
+        Cad.exec("file.save_as", JSONObject().put("overwrite", true).put("path", file.absolutePath)) { r ->
+            if (r != null) finish(file)
+            else if (backup != null) finish(backup)
+        }
+    }
+
+    private fun picked(u: Uri?) {
+        val job = pending
+        pending = null
+        val staged = job?.staged?.let(::File)
+        Diagnostics.event("file.picked", "kind=" + job?.kind + " chosen=" + (u != null) + " sameProcess=" + (job?.process == process))
+        if (u == null) { staged?.delete(); return }
+        when (job?.kind) {
+            PickerJob.OPEN -> openUri(u, insert = false)
+            PickerJob.INSERT -> openUri(u, insert = true)
+            PickerJob.EXPORT -> deliver(checkNotNull(staged), u, job.label, created = true) { staged.delete() }
+            PickerJob.SAVE -> {
+                if (FusionInput.isArchive(name(u))) {
+                    staged?.delete()
+                    Cad.message = "Fusion files are import-only. Choose a new .sc file."
+                    return
+                }
+                runCatching { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+                // After a restart the engine may hold a different design. Use the copy made
+                // when Save as was tapped, and leave the open design marked as unsaved.
+                if (job.process == process) writeDesign(u, staged)
+                else deliver(checkNotNull(staged), u, "Saved", created = true) { ok -> if (ok) staged.delete() }
+            }
+            else -> {
+                removeEmpty(u)
+                Cad.message = "Android restarted the app while you were choosing a file. Nothing was saved or opened. Try again."
             }
         }
     }
 
+    private fun stage(extension: String): File {
+        val dir = File(filesDir, "outgoing")
+        check(dir.isDirectory || dir.mkdirs()) { "Could not prepare the file" }
+        // Leftovers from a picker that never returned.
+        dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 86_400_000L }?.forEach { it.delete() }
+        return File(dir, java.util.UUID.randomUUID().toString() + "." + extension)
+    }
+
+    private fun choose(kind: String, staged: File, label: String, name: String) {
+        pending = PickerJob(kind, staged.absolutePath, label, process)
+        runCatching { creator.launch(name) }.onFailure {
+            pending = null
+            staged.delete()
+            Cad.message = "Could not open the file picker. Try again."
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        pending?.let { outState.putStringArrayList("picker", it.pack()) }
+        super.onSaveInstanceState(outState)
+    }
+
     private fun base() = Cad.doc.optString("name", "design").ifBlank { "design" }.replace(Regex("[^A-Za-z0-9._ -]"), "_")
 
-    override fun open() { pending = { openUri(it, insert = false) }; opener.launch(arrayOf("*/*")) }
-    override fun insert() { pending = { openUri(it, insert = true) }; opener.launch(arrayOf("*/*")) }
+    override fun open() { pending = PickerJob(PickerJob.OPEN, null, "", process); opener.launch(arrayOf("*/*")) }
+    override fun insert() { pending = PickerJob(PickerJob.INSERT, null, "", process); opener.launch(arrayOf("*/*")) }
 
     override fun exportDiagnostics() {
         diagnosticsExporter.launch("GLUform-diagnostics-" + System.currentTimeMillis() + ".txt")
@@ -270,31 +354,37 @@ class MainActivity : ComponentActivity(), FileOps {
 
     override fun save() {
         val u = saveUri
-        if (u == null) saveAs() else writeOut("file.save_as", JSONObject().put("overwrite", true), File(filesDir, "work/${name(u).removeSuffix(".sc")}.sc"), u, "Saved", true)
+        if (u == null) saveAs() else writeDesign(u, null)
     }
 
+    // The file is written locally before the picker opens. A design that cannot be saved is
+    // reported at once and never leaves an empty file behind.
     override fun saveAs() {
-        pending = target@{ u ->
-            if (FusionInput.isArchive(name(u))) {
-                Cad.message = "Fusion files are import-only. Choose a new .sc file."
-                return@target
+        val file = runCatching { stage("sc") }.getOrElse { Cad.message = "Could not prepare the file. Check free storage."; return }
+        Cad.saveRecovery(file) { ok ->
+            if (ok && file.length() > 0L) choose(PickerJob.SAVE, file, "Saved", base() + ".sc")
+            else {
+                file.delete()
+                Cad.message = "This design could not be saved. No file was created. Check free storage and try again."
             }
-            runCatching { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
-            saveUri = u; prefs.edit().putString("saveUri", u.toString()).apply()
-            writeOut("file.save_as", JSONObject().put("overwrite", true), File(filesDir, "work/${name(u).removeSuffix(".sc")}.sc"), u, "Saved", true)
         }
-        creator.launch(base() + ".sc")
     }
 
     override fun export(format: String, quality: String) {
         if (Cad.scene.bodies.isEmpty()) { Cad.message = "There is nothing to export yet: the design has no bodies."; return }
-        pending = { u ->
-            val f = File(cacheDir, "out/${base()}.$format")
-            if (format == "stl") writeOut("file.export_stl", JSONObject().put("quality", quality), f, u, "Exported STL", false)
-            else writeOut("file.export", JSONObject().put("format", format), f, u, "Exported ${format.uppercase()}", false)
+        val file = runCatching { stage(format) }.getOrElse { Cad.message = "Could not prepare the file. Check free storage."; return }
+        val params = JSONObject().put("path", file.absolutePath)
+        val name = base() + "." + format
+        fun ready(r: JSONObject?) {
+            if (r != null && file.length() > 0L) choose(PickerJob.EXPORT, file, "Exported ${format.uppercase()}", name)
+            else { file.delete(); if (r != null) Cad.message = "The export produced an empty file. Nothing was saved." }
         }
-        creator.launch(base() + "." + format)
+        if (format == "stl") Cad.exec("file.export_stl", params.put("quality", quality)) { ready(it) }
+        else Cad.exec("file.export", params.put("format", format)) { ready(it) }
     }
 
-    companion object { private var started = false }
+    companion object {
+        private var started = false
+        private val process = java.util.UUID.randomUUID().toString()
+    }
 }

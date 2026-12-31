@@ -153,8 +153,12 @@ internal class ManualOpenAutosaveGate {
     @Volatile private var safe = true
     @Volatile private var generation = 0L
     @Volatile private var awaitingSuccess = false
+    private var restorable = false
 
-    @Synchronized fun begin(): Long {
+    /** [resumable] is false while another document is still being restored. */
+    @Synchronized fun begin(resumable: Boolean = true): Long {
+        // An earlier open that is still pending leaves safe false, so it is never restored.
+        restorable = safe && resumable
         safe = false
         awaitingSuccess = true
         return ++generation
@@ -164,6 +168,16 @@ internal class ManualOpenAutosaveGate {
     @Synchronized fun succeeded(request: Long): Boolean {
         if (request != generation || !awaitingSuccess) return false
         awaitingSuccess = false
+        safe = true
+        return true
+    }
+
+    /** The chosen file failed before any native open. The current document is untouched, so
+     * autosave returns to its earlier state. Must not be called once doc.open was queued. */
+    @Synchronized fun abandoned(request: Long): Boolean {
+        if (request != generation || !awaitingSuccess || !restorable) return false
+        awaitingSuccess = false
+        restorable = false
         safe = true
         return true
     }

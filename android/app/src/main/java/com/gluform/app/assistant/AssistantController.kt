@@ -219,19 +219,20 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     }
 
     fun exportCopy(name: String, to: Uri) {
-        val item = offlineCopy?.takeIf { it.file.name == name } ?: return
-        if (working) return
+        val item = offlineCopy?.takeIf { it.file.name == name && !working }
+        if (item == null) {
+            // The picker has already created an empty file. Say so instead of returning quietly.
+            status = "The checked copy was not ready. Nothing was saved, so the new file is empty. Tap Save .sc copy again."
+            return
+        }
         val id = ++serial
         working = true
         status = "Saving the checked design locally…"
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    item.file.inputStream().use { input ->
-                        checkNotNull(app.contentResolver.openOutputStream(to,"wt")).use { output ->
-                            check(input.copyTo(output) == item.file.length())
-                        }
-                    }
+                    com.gluform.app.DocumentTransfer.send(item.file,
+                        { app.contentResolver.openOutputStream(to,"wt") },{ app.contentResolver.openInputStream(to) })
                 }
                 if (id == serial) status = "Saved a separate .sc design. Open it from File. No model call."
             } catch (e: CancellationException) { throw e }

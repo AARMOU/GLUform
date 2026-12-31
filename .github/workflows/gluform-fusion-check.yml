@@ -116,7 +116,7 @@ jobs:
           import glob, xml.etree.ElementTree as ET
           reports = [ET.parse(f).getroot() for f in glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml")]
           assert reports
-          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest", "AgentRecoveryTest", "ProviderStreamTest"]:
+          for name in ["DocumentTransferTest", "AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest", "AgentRecoveryTest", "ProviderStreamTest"]:
               suite = next(r for r in reports if r.attrib['name'].split('.')[-1]==name)
               assert int(suite.attrib["tests"])>int(suite.attrib["skipped"])
           assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest','AgentTest','AgentRecoveryTest','ProviderStreamTest'])
