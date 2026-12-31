@@ -34,7 +34,10 @@ fn sizes() -> Vec<[f64;3]> {
     bounds().into_iter().map(|(_,lo,hi)| std::array::from_fn(|i| hi[i]-lo[i])).collect()
 }
 fn no_leaks(dir: &Path) {
-    assert!(fs::read_dir(dir).unwrap().all(|e| e.unwrap().path().extension().and_then(|s|s.to_str())!=Some("step")));
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(!path.is_dir() && path.extension().and_then(|s| s.to_str()) != Some("step"), "staging leak: {path:?}");
+    }
 }
 #[test]
 fn archive_to_editable_solid_and_saved_design() {
@@ -49,6 +52,7 @@ fn archive_to_editable_solid_and_saved_design() {
     let imported=ok("doc.open",json!({"path":part}));
     println!("Fusion cube open: {imported}");
     assert_eq!(imported["fusion_import"],true);
+    assert_eq!(imported["component_name"], "Fusion");
     let initial=sizes();
     assert_eq!(initial.len(),1);
     assert!(initial[0].iter().all(|v|(v-10.0).abs()<0.001), "expected 10 mm cube, got {initial:?}");
@@ -103,7 +107,20 @@ fn read_real_fusion_solids() {
         println!("{stem} -> {result}, bounds (mm): {:?}",sizes());
         assert_eq!(result["ok"],true);
         assert!(!sizes().is_empty());
-        if stem=="joint_revolute_angle_offset_limits" { assert_eq!(sizes().len(),2); }
+        let actual = sizes();
+        if stem=="joint_revolute_angle_offset_limits" {
+            assert_eq!(actual.len(),2);
+            for expected in [[10.0,10.0,10.0],[40.0,30.0,10.0]] {
+                assert!(actual.iter().any(|size| (0..3).all(|i| (size[i]-expected[i]).abs()<0.001)));
+            }
+        } else {
+            assert_eq!(actual.len(),7);
+            let mut heights: Vec<_> = actual.iter().map(|s| s[2]).collect();
+            heights.sort_by(f64::total_cmp);
+            for (height,expected) in heights.iter().zip([15.,15.,15.,15.,20.,25.,25.]) {
+                assert!((*height-expected).abs()<0.001);
+            }
+        }
         no_leaks(work.path());
     }
 }

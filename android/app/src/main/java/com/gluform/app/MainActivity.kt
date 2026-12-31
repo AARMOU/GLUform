@@ -187,7 +187,11 @@ class MainActivity : ComponentActivity(), FileOps {
             // Ignore both success and failure from superseded file preparations. An old
             // read failure must not replace the current document's status or enqueue an open.
             if (!insert && !manualOpenGate.isPending(openRequest!!)) { stage?.delete(); return@onEngine }
-            if (err != null) { stage?.delete(); Cad.message = err; return@onEngine }
+            if (err != null) {
+                stage?.delete()
+                Cad.message = if (fusion && !insert) FusionInput.failedOpen(err) else err
+                return@onEngine
+            }
             val cmd = FusionInput.command(ext, insert)
             Cad.form = null; Cad.selection.clear()
             Cad.execStaged(cmd, JSONObject().put("path", f.absolutePath),
@@ -210,6 +214,8 @@ class MainActivity : ComponentActivity(), FileOps {
                         Cad.message = "Fusion geometry imported without the timeline. Save a .sc copy." +
                             if (notices > 0) " $notices import notices. Check dimensions and bodies." else ""
                     }
+                } else if (fusion && !insert && manualOpenGate.isPending(openRequest!!)) {
+                    Cad.message = FusionInput.failedOpen(Cad.lastError ?: "Fusion import failed.")
                 }
             }
         }

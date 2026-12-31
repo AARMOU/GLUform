@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Read, Write, Cursor};
 use std::path::Path;
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_ARCHIVE: u64 = 32 * MIB;
@@ -32,7 +32,7 @@ impl Write for Bounded<'_> {
 
 pub(crate) struct Part {
     // Dropping this object unlinks the temporary file on error, panic or success.
-    _stage: NamedTempFile,
+    _stage: TempDir,
     pub notices: usize,
 }
 
@@ -86,14 +86,18 @@ pub(crate) fn prepare(cmd: &str, parameters: &mut Value) -> Result<Option<Part>,
         return Err("No solids to import. Mesh-only and sketch-only designs are unsupported.".into());
     }
     let notices = report.losses.len() + validation.findings.len() + losses.len();
-    let mut stage = tempfile::Builder::new().prefix("Fusion-").suffix(".step").tempfile_in(dir)
-        .map_err(|_| "Cannot prepare a private Fusion import file.")?;
+    // A private directory isolates simultaneous preparations. Use a stable component
+    // name inside it so the temporary random suffix never appears in the model tree.
+    let stage = tempfile::Builder::new().prefix("glu-fusion-").tempdir_in(dir)
+        .map_err(|_| "Cannot prepare a private Fusion import folder.")?;
+    let step = stage.path().join("Fusion.step");
     {
-        let mut out = Bounded { file: stage.as_file_mut(), remaining: MAX_STEP };
+        let mut file = File::create_new(&step).map_err(|_| "Cannot stage the Fusion import.")?;
+        let mut out = Bounded { file: &mut file, remaining: MAX_STEP };
         plan.write_to(&mut out).map_err(|_| "Cannot write the Fusion geometry within mobile limits.")?;
         out.flush().map_err(|_| "Cannot finish the Fusion import.")?;
         if out.remaining == MAX_STEP { return Err("Fusion import returned no solids.".into()); }
     }
-    parameters["path"] = Value::String(stage.path().to_str().ok_or("Invalid private cache path")?.to_owned());
+    parameters["path"] = Value::String(step.to_str().ok_or("Invalid private cache path")?.to_owned());
     Ok(Some(Part { _stage: stage, notices }))
 }

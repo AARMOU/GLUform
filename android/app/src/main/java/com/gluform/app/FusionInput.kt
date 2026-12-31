@@ -10,6 +10,9 @@ internal object FusionInput {
 
     fun isArchive(name: String) = name.substringAfterLast('.', "").lowercase() in setOf("f3d", "f3z")
 
+    fun failedOpen(reason: String) =
+        "Autosave paused. Use Save As and reopen the saved copy. " + reason.take(150)
+
     fun command(extension: String, insert: Boolean): String = when {
         !insert -> "doc.open"
         extension.lowercase() in setOf("step", "stp", "igs", "iges", "fcstd", "3dm", "f3d") -> "file.insert_step"

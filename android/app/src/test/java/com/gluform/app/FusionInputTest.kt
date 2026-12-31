@@ -18,6 +18,13 @@ class FusionInputTest {
         assertEquals("file.insert_mesh", FusionInput.command("stl", true))
     }
 
+    @Test fun failedOpenShowsRecoveryAdviceEvenForLongEngineErrors() {
+        val text = FusionInput.failedOpen("error".repeat(1000))
+        assertTrue(text.startsWith("Autosave paused."))
+        assertTrue(text.contains("Save As"))
+        assertTrue(text.length < 250)
+    }
+
     @Test fun archiveCopyChecksStreamLengthWithoutTrustingTheProvider() {
         val bytes = ByteArray(65537) { it.toByte() }
         val out = ByteArrayOutputStream()
