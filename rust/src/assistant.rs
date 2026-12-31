@@ -2,7 +2,9 @@
 //! The UI resolves numbered targets from local picks. Provider text is never executable.
 use super::{Bridge, Session, Value, json, scene_of, with};
 use super::cad_tools;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use solidcraft_engine::doc::progress::{self, Progress};
 
 const LABEL: &str = "GLUform assistant";
 const BAD: &str = "Invalid assistant operation";
@@ -167,6 +169,7 @@ fn observations(source: &Session, copy: &Session, targets: &[Value], replies: &[
     }
     let mut bodies = Vec::new();
     for (i,(id, name)) in refs.iter().take(64).enumerate() {
+        if progress::cancelled() { return Err("CAD check stopped.".into()); }
         let mut item = json!({"ref":id});
         if share && i < 6 && copy.active_sketch.is_none() {
             if let Ok(numbers) = cad_tools::geometry(copy,name,"measure",0) {
@@ -197,6 +200,7 @@ fn evaluate(source: &Session, input: &Value, stage: Option<&Value>) -> Checked<(
     let mut removed = std::collections::BTreeSet::new();
     let before = source.world_state().map_err(|e| e.to_string())?.bodies.len();
     for (i, step) in steps.iter().enumerate() {
+        if progress::cancelled() { return Err("CAD check stopped.".into()); }
         let ordinal = i+1;
         let (id, args) = match step["op"].as_str() {
             Some("cad") => cad_tools::plan_step(step, targets, &replies),
@@ -251,45 +255,147 @@ fn evaluate(source: &Session, input: &Value, stage: Option<&Value>) -> Checked<(
     Ok((copy, summary))
 }
 
-pub(crate) fn run(b: &mut Bridge, cmd: &str, input: &Value) -> Checked<Value> {
+// Capture only the session's copy-on-write state under the live bridge lock.
+// Replay, exact measurements, booleans and tessellation all happen after release.
+fn capture(plan: &Value) -> Checked<Session> {
+    with(|b| {
+        check_design(&b.session,plan)?;
+        Ok(b.session.scratch())
+    })
+}
+
+struct Prepared {
+    ticket: u64,
+    uid: u64,
+    revision: u64,
+    session: Session,
+    summary: Value,
+}
+
+static READY: Mutex<Option<Prepared>> = Mutex::new(None);
+static RUNNING: Mutex<Option<(u64,Arc<Progress>)>> = Mutex::new(None);
+static CANCELLED_THROUGH: AtomicU64 = AtomicU64::new(0);
+
+fn commit(b: &mut Bridge, prepared: Prepared) -> Checked<Value> {
+    let live = &mut b.session;
+    if live.uid != prepared.uid || live.revision != prepared.revision || live.active_sketch.is_some()
+        || !prepared.session.undo.first().is_some_and(|u| Arc::ptr_eq(&u.doc,&live.doc)) {
+        return Err(STALE.into());
+    }
+    live.accept_computed(prepared.session);
+    Ok(prepared.summary)
+}
+
+fn prepare(ticket: u64, plan: &Value) -> Checked<Prepared> {
+    let source = capture(plan)?;
+    let (session,summary) = evaluate(&source,plan,None)?;
+    Ok(Prepared {ticket,uid:source.uid,revision:source.revision,session,summary})
+}
+
+pub(crate) fn run(cmd: &str, input: &Value) -> Checked<Value> {
     match cmd {
         "assistant.catalog" => Ok(cad_tools::catalog()),
         "assistant.geometry" => {
-            let selected = picks(&b.session, input)?;
+            let source = capture(input)?;
+            let selected = picks(&source, input)?;
             let index = input["target"].as_u64().and_then(|n| n.checked_sub(1)).ok_or(BAD)?;
             let name = selected.get(index as usize).and_then(|t| t["body"].as_str()).ok_or(BAD)?;
             let kind = input["kind"].as_str().ok_or(BAD)?;
             let offset = input["offset"].as_u64().filter(|n| *n <= 1_000_000).ok_or(BAD)?;
-            cad_tools::geometry(&b.session,name,kind,offset as usize)
+            cad_tools::geometry(&source,name,kind,offset as usize)
         }
         "assistant.stage" => {
-            // Trial only. Open sketches can continue into the next stage. Neither
-            // Preview nor Apply accepts this envelope or an unfinished sketch.
-            let (_,summary) = evaluate(&b.session,&input["plan"],Some(input))?;
+            let plan = &input["plan"];
+            let source = capture(plan)?;
+            let (_,summary) = evaluate(&source,plan,Some(input))?;
             if input.get("query").is_some() { Ok(summary["draft"].clone()) } else { Ok(summary) }
         }
-        "assistant.undo" => {
+        "assistant.undo" => with(|b| {
             exact(input, &["uid","revision"])?;
             check_design(&b.session,input)?;
             if !b.session.undo.last().is_some_and(|step| step.label == LABEL) {
                 return Err(STALE.into());
             }
             b.session.execute("edit.undo",&json!({})).map_err(|e| e.to_string())
+        }),
+        "assistant.check" => Ok(evaluate(&capture(input)?,input,None)?.1),
+        // Desktop bridge tests and direct command clients use the same stamp check.
+        "assistant.apply" => {
+            let result = prepare(0,input)?;
+            with(|b| commit(b,result))
         }
-        "assistant.check" | "assistant.apply" => {
-            let (evaluated, summary) = evaluate(&b.session,input,None)?;
-            if cmd == "assistant.apply" { b.session.accept_computed(evaluated); }
-            Ok(summary)
+        // Only Android's explicitly approved operation can have a prepared ticket.
+        "assistant.commit" => {
+            exact(input,&["ticket"])?;
+            let ticket = input["ticket"].as_u64().ok_or(BAD)?;
+            let prepared = {
+                let mut slot = READY.lock().unwrap_or_else(|e| e.into_inner());
+                if !slot.as_ref().is_some_and(|p| p.ticket==ticket) { return Err(STALE.into()); }
+                slot.take().ok_or(STALE)?
+            };
+            if ticket <= CANCELLED_THROUGH.load(Ordering::Acquire) { return Err(STALE.into()); }
+            with(|b| commit(b,prepared))
         }
         _ => Err(BAD.into())
     }
 }
 
-/// Preview meshes belong to an isolated bridge. Never replace the live ray-picking table.
 pub fn preview(payload: &str) -> Checked<Vec<u8>> {
-    let input = serde_json::from_str(payload).map_err(|_| BAD)?;
-    with(|b| {
-        let mut staged = Bridge { session: evaluate(&b.session, &input,None)?.0, pick: Vec::new() };
-        Ok(scene_of(&mut staged))
+    let input:Value = serde_json::from_str(payload).map_err(|_| BAD)?;
+    let source = capture(&input)?;
+    let mut staged = Bridge { session: evaluate(&source, &input,None)?.0, pick: Vec::new() };
+    Ok(scene_of(&mut staged))
+}
+
+/// Cancel the job's own progress token. Never interrupt the live document or a
+/// recovery write. The watermark closes the race with a worker just starting up.
+pub fn cancel(ticket: u64) {
+    CANCELLED_THROUGH.fetch_max(ticket, Ordering::AcqRel);
+    if let Some((id,token)) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *id==ticket { token.cancel(); }
+    }
+    let mut slot = READY.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|p| p.ticket==ticket) { *slot=None; }
+}
+
+struct Running(u64);
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut slot = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(id,_)| *id==self.0) { *slot=None; }
+    }
+}
+
+fn watched<T>(ticket: u64, work: impl FnOnce()->Checked<T>) -> Checked<T> {
+    let token = Arc::new(Progress::default());
+    {
+        let mut slot = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() || ticket <= CANCELLED_THROUGH.load(Ordering::Acquire) {
+            return Err("CAD worker busy or stopped.".into());
+        }
+        *slot=Some((ticket,token.clone()));
+    }
+    let _active = Running(ticket);
+    let result = progress::watch(token.clone(),work);
+    if token.is_cancelled() { return Err("CAD check stopped.".into()); }
+    result
+}
+
+pub fn work(ticket:u64, cmd:&str, payload:&str) -> Checked<Vec<u8>> {
+    watched(ticket,|| {
+        if cmd=="assistant.preview" { return preview(payload); }
+        let plan:Value=serde_json::from_str(payload).map_err(|_|BAD)?;
+        let result = match cmd {
+            "assistant.prepare" => {
+                let ready=prepare(ticket,&plan)?;
+                let mut slot=READY.lock().unwrap_or_else(|e|e.into_inner());
+                if ticket <= CANCELLED_THROUGH.load(Ordering::Acquire) { return Err(STALE.into()); }
+                *slot=Some(ready);
+                json!({"ticket":ticket})
+            }
+            "assistant.check" | "assistant.stage" | "assistant.geometry" => run(cmd,&plan)?,
+            _ => return Err(BAD.into()),
+        };
+        Ok(json!({"ok":true,"result":result}).to_string().into_bytes())
     })
 }

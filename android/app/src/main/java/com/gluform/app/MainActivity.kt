@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity(), FileOps {
         setContent { App(this) }
     }
 
+    override fun onStart() { super.onStart(); Cad.foreground = true }
     override fun onResume() { super.onResume(); Diagnostics.event("activity.resume", "ui resumed") }
     override fun onPause() { Diagnostics.event("activity.pause", "ui backgrounded"); Diagnostics.flush(); super.onPause() }
     override fun onDestroy() { Diagnostics.event("activity.destroy", "finishing=" + isFinishing); Diagnostics.flush(); super.onDestroy() }
@@ -113,6 +114,7 @@ class MainActivity : ComponentActivity(), FileOps {
     private val autosaveGeneration = AutosaveGeneration()
 
     override fun onStop() {
+        Cad.foreground = false
         super.onStop()
         Diagnostics.event("activity.stop", "autosaveRecovery=" + (autosaveRecovery != null) + " timeline=" + (Cad.doc.optJSONArray("timeline")?.length() ?: -1))
         Diagnostics.flush()
@@ -132,8 +134,8 @@ class MainActivity : ComponentActivity(), FileOps {
         val openGeneration = manualOpenGate.currentGeneration()
         val request = autosaveGeneration.next()
         Diagnostics.event("autosave.stage", "generation=" + request + " previousPresent=" + (candidate.previous?.isFile == true))
-        Cad.exec("file.save_as", JSONObject().put("path", candidate.target.absolutePath).put("overwrite", true), quiet = true) { result ->
-            Diagnostics.event("autosave.callback", "generation=" + request + " success=" + (result != null) + " size=" + candidate.target.length() + " isLatest=" + autosaveGeneration.isLatest(request))
+        Cad.saveRecovery(candidate.target) { success ->
+            Diagnostics.event("autosave.callback", "generation=" + request + " success=" + success + " size=" + candidate.target.length() + " isLatest=" + autosaveGeneration.isLatest(request))
             // Serialize the final generation checks and recovery-pointer commit with manual
             // Open admission. A new Open must never slip between validation and publication.
             var saved = false
@@ -141,13 +143,13 @@ class MainActivity : ComponentActivity(), FileOps {
             manualOpenGate.publishIfCurrent(openGeneration) {
                 eligible = manualOpenGate.mayAutosave() && autosaveGeneration.isLatest(request)
                 if (eligible) {
-                    saved = runCatching { store.finish(candidate, result != null) }.getOrDefault(false)
+                    saved = runCatching { store.finish(candidate, success) }.getOrDefault(false)
                 }
             }
             if (!eligible) {
                 // A superseded candidate is never allowed to replace the recovery pointer.
                 candidate.target.delete()
-                return@exec
+                return@saveRecovery
             }
             if (!saved) Cad.message = "Autosave failed; your previous recovery snapshot was preserved"
         }

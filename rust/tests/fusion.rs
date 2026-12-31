@@ -360,3 +360,70 @@ fn agent_draft_is_private_replayable_and_cannot_commit_open_sketches() {
     assert_eq!(run("assistant.stage",json!({"plan":initial,"geometry":true}))["ok"],false);
     assert_eq!(sizes().len(),1);
 }
+
+#[test]
+fn recovery_writes_and_reopens_while_ai_is_blocked_and_draft_cancel_is_isolated() {
+    use std::sync::{Arc,mpsc};
+    use std::time::{Duration, Instant};
+    use std::thread;
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    ok("solid.box", json!({"length":10,"width":20,"height":3,"operation":"new"}));
+    let dir=tempfile::tempdir().unwrap();
+    let file=dir.path().join("checkpoint.sc");
+    let state=cadbridge::status();
+    let req=plan(json!([{"op":"cylinder","diameter":3,"height":10,"x":40,"y":0,"z":0}]),json!([]));
+    let (tx,rx)=mpsc::channel();
+    // Wait inside the real trial's pre-command hook. A shared live lock would
+    // prevent the save from completing until this bounded hold expires.
+    with(|b| b.session.set_command_check(Some(Arc::new(move |id,_,_| {
+        if id=="solid.cylinder" {
+            tx.send(()).unwrap();
+            let start=Instant::now();
+            while !solidcraft_engine::doc::progress::cancelled() {
+                if start.elapsed() > Duration::from_secs(15) { return Err("test deadline".into()); }
+                thread::sleep(Duration::from_millis(3));
+            }
+            return Err("cancelled".into());
+        }
+        Ok(())
+    }))));
+    let payload=json!({"plan":req,"geometry":true}).to_string();
+    let job=thread::spawn(move ||cadbridge::assistant::work(10,"assistant.stage",&payload));
+    rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    let began=Instant::now();
+    assert!(cadbridge::recovery_copy(file.to_str().unwrap()));
+    assert_eq!(cadbridge::status(),state,"recovery changed live flags, revision or path");
+    let mut reader=solidcraft_engine::Session::new(solidcraft_engine::doc::Document::default());
+    reader.execute("doc.open",&json!({"path":file})).unwrap();
+    let restored=reader.execute("inspect.measure",&json!({})).unwrap();
+    assert!((restored["total"]["volume_mm3"].as_f64().unwrap()-600.0).abs()<0.001);
+    assert!(!job.is_finished(),"recovery waited for the blocked trial");
+    println!("Recovery saved and reopened while AI trial held, elapsed_ms={}",began.elapsed().as_millis());
+    cadbridge::assistant::cancel(10);
+    assert!(job.join().unwrap().is_err());
+    with(|b|b.session.set_command_check(None));
+    assert_eq!(cadbridge::status(),state);
+    assert_eq!(sizes().len(),1);
+
+    // A cancelled or stale approval cannot replace newer work. The next job can still run.
+    cadbridge::assistant::work(11,"assistant.prepare",&req.to_string()).unwrap();
+    cadbridge::assistant::cancel(11);
+    assert_eq!(run("assistant.commit",json!({"ticket":11}))["ok"],false);
+    cadbridge::assistant::work(12,"assistant.prepare",&req.to_string()).unwrap();
+    assert_eq!(sizes().len(),1);
+    ok("solid.box",json!({"length":4,"width":4,"height":4,"center":[100,0,0],"operation":"new"}));
+    assert_eq!(run("assistant.commit",json!({"ticket":12}))["ok"],false);
+    assert_eq!(sizes().len(),2);
+    let mut fresh=req.clone();
+    fresh["revision"]=stamp()["revision"].clone();
+    let preview=cadbridge::assistant::work(13,"assistant.preview",&fresh.to_string()).unwrap();
+    assert_eq!(u32::from_le_bytes(preview[4..8].try_into().unwrap()),3);
+    cadbridge::assistant::work(14,"assistant.prepare",&fresh.to_string()).unwrap();
+    assert_eq!(run("assistant.commit",json!({"ticket":13}))["ok"],false);
+    ok("assistant.commit",json!({"ticket":14}));
+    assert_eq!(sizes().len(),3);
+    assert_eq!(run("assistant.commit",json!({"ticket":14}))["ok"],false);
+    ok("assistant.undo",stamp());
+    assert_eq!(sizes().len(),2);
+}

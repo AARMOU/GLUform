@@ -138,7 +138,8 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
             if (a.working) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (plan != null) {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = a::deny, enabled = !a.working) { Text("Decline") }
+                    if (a.canStop) OutlinedButton(onClick = a::stop) { Text("Stop") }
+                    else TextButton(onClick = a::deny, enabled = !a.working) { Text("Decline") }
                     OutlinedButton(onClick = a::inspect, enabled = a.fresh(plan)) { Text("Preview") }
                     Button(onClick = a::apply, enabled = a.fresh(plan)) { Text("Apply") }
                 }
@@ -196,6 +197,7 @@ private fun Settings(a: AssistantController) {
     var endpoint by remember { mutableStateOf(previous?.endpoint ?: format.example) }
     var model by remember { mutableStateOf(previous?.model.orEmpty()) }
     var secret by remember { mutableStateOf(previous?.secret.orEmpty()) }
+    var outputLimit by remember { mutableStateOf(previous?.outputLimit ?: Provider.DEFAULT_OUTPUT) }
     var keep by remember { mutableStateOf(a.remembered) }
     fun close() { if (!a.settingsBusy) a.setup = false }
     Dialog(onDismissRequest = { close() }, properties = DialogProperties(usePlatformDefaultWidth = false,
@@ -223,6 +225,14 @@ private fun Settings(a: AssistantController) {
                     modifier = Modifier.fillMaxWidth(), enabled = !a.settingsBusy)
                 OutlinedTextField(model, { model = it }, label = { Text("Model ID") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(), enabled = !a.settingsBusy)
+                if (format != Protocol.CHAT) {
+                    Text("Output tokens per reply",fontWeight=FontWeight.Bold,fontSize=14.sp)
+                    Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                        for (cap in Provider.limits) FilterChip(outputLimit==cap,{outputLimit=cap},
+                            label={ Text("${cap/1024}k") },enabled = !a.settingsBusy)
+                    }
+                    Text("Higher limits allow longer replies and may cost more. Choose a limit your model supports.",fontSize=12.sp)
+                }
                 OutlinedTextField(secret, { secret = it }, label = { Text("API key if required") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     visualTransformation = PasswordVisualTransformation(), singleLine = true,
@@ -237,7 +247,7 @@ private fun Settings(a: AssistantController) {
                 if (a.settingsError.isNotBlank()) Text(a.settingsError, color = MaterialTheme.colorScheme.error)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(onClick = {
-                        val p = runCatching { Provider(format, endpoint.trim(), model.trim(), secret.trim()) }.getOrNull()
+                        val p = runCatching { Provider(format, endpoint.trim(), model.trim(), secret.trim(),outputLimit) }.getOrNull()
                         if (p == null) a.settingsError = "Enter an HTTPS URL with a path, a model ID and a valid key if required."
                         else a.configure(p, keep)
                     }, enabled = !a.settingsBusy) { Text("Use provider") }

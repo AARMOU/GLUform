@@ -69,3 +69,32 @@ pub extern "system" fn Java_com_gluform_app_engine_Native_sketchCurves<'a>(mut e
     let r = std::panic::catch_unwind(crate::sketch_curves).unwrap_or_else(|_| "[]".into());
     out(&mut env, r)
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gluform_app_engine_Native_recoveryCopy<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, path: JString<'a>,
+) -> jni::sys::jboolean {
+    crate::recovery_copy(&text(&mut env,&path)) as jni::sys::jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gluform_app_engine_Native_assistantWork<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, id: jni::sys::jlong, op: JString<'a>, params: JString<'a>,
+) -> jbyteArray {
+    let (cmd,input)=(text(&mut env,&op),text(&mut env,&params));
+    let result = std::panic::catch_unwind(|| crate::assistant::work(id as u64,&cmd,&input));
+    let bytes=match result {
+        Ok(Ok(b))=>b,
+        _ if cmd=="assistant.preview" => return std::ptr::null_mut(),
+        Ok(Err(e))=>serde_json::json!({"ok":false,"error":e}).to_string().into_bytes(),
+        Err(_)=>serde_json::json!({"ok":false,"error":"CAD trial failed."}).to_string().into_bytes(),
+    };
+    env.byte_array_from_slice(&bytes).map(|a|a.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gluform_app_engine_Native_cancelAssistant(
+    _: JNIEnv, _: JClass, id: jni::sys::jlong,
+) {
+    if id>0 { let _ = std::panic::catch_unwind(|| crate::assistant::cancel(id as u64)); }
+}

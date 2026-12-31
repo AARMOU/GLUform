@@ -38,7 +38,7 @@ internal class ProviderStore(context: Context) {
         val decoded = cipher.doFinal(bytes, 12, bytes.size - 12)
         val json = JSONObject(String(decoded, Charsets.UTF_8))
         return Provider(Protocol.valueOf(json.getString("protocol")), json.getString("endpoint"),
-            json.getString("model"), json.getString("key"))
+            json.getString("model"), json.getString("key"), json.optInt("outputLimit", Provider.DEFAULT_OUTPUT))
     }
 
     @Synchronized fun save(config: Provider?) {
@@ -50,7 +50,7 @@ internal class ProviderStore(context: Context) {
             return
         }
         val json = JSONObject().put("protocol", config.format.name).put("endpoint", config.endpoint)
-            .put("model", config.model).put("key", config.secret)
+            .put("model", config.model).put("key", config.secret).put("outputLimit",config.outputLimit)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key(true))
         val iv = cipher.iv

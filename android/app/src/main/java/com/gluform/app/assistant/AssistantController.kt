@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.gluform.app.Cad
+import com.gluform.app.Diagnostics
 import com.gluform.app.engine.Scene
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -156,6 +157,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     }
 
     fun stop() {
+        if (working) Diagnostics.event("ai.stop","stages=${active?.model?.count ?: 0}")
         preserve()
         active = null
         serial++
@@ -202,6 +204,10 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     fun send() {
         val service = provider ?: return
         if (!canSend) return
+        if (CadWorker.phone.occupied) {
+            status = "A previous CAD check is still stopping. Wait before sending again."
+            return
+        }
         val saved = checkpoint
         val addition = draft.trim()
         val question = saved?.question ?: addition
@@ -219,7 +225,10 @@ internal class AssistantController(context: Context, private val scope: Coroutin
             Exchange(it.question, listOf(it.answer, it.outcome).filter(String::isNotBlank).joinToString("\n"))
         }
         val id = ++serial
-        val call = ModelCall()
+        val traceId = System.nanoTime()
+        val report: (String,String) -> Unit = { event, data -> Diagnostics.event(event,"turn=$traceId $data") }
+        val call = ModelCall(report)
+        report("ai.turn.begin","budget=$requestBudget resume=${saved!=null} readOnly=$read")
         request = call
         working = true
         status = if (includeView) "Capturing the CAD view…" else "Preparing request…"
@@ -260,8 +269,8 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                 active = session
                 val turn = CadTurn(info,book,read,multi,
                     valid = { id == serial && isActive && current(info) && canUseDesign },
-                    native = { command, payload -> Cad.assistantQuery(command, payload) },
-                    progress = { if (id == serial) status = it })
+                    native = { command, payload -> CadWorker.phone.query(command, payload) },
+                    progress = { if (id == serial) status = it },report=report)
                 val outcome = withTimeout(if (multi && !read) 720_000L else 180_000L) {
                     turn.run(context,session.model) { round, more, input ->
                         val checked = if (session.model.count > 0) " · ${session.model.progress}" else ""
@@ -270,11 +279,12 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                             ModelApi.request(service,session.past,question,input,pictures,read,book,more)
                         }
                         if (id != serial || !current(info) || !canUseDesign) throw RequestFailure("The model or picks changed. Send again.")
-                        withContext(Dispatchers.IO) { call.send(service,body,read) }
+                        withContext(Dispatchers.IO) { call.send(service,body,read,round) }
                     }
                 }
                 if (id != serial || !isActive || !current(info)) return@launch
                 val proposal = outcome.proposal
+                report("ai.turn.end","requests=${outcome.calls} paused=${outcome.paused} review=${proposal!=null} steps=${session.model.size}")
                 if (entries.size >= 48) entries.removeAt(0)
                 pending = proposal
                 checkpoint = session.takeIf { outcome.paused }
@@ -290,6 +300,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                 }
             } catch (_: TimeoutCancellationException) {
                 call.stop()
+                report("ai.turn.timeout","budget=$requestBudget")
                 if (id == serial) status = "Provider timed out. No changes applied."
             } catch (e: CancellationException) { throw e }
             catch (e: RequestFailure) { if (id == serial) status = e.display }
@@ -324,11 +335,16 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         val id = ++serial
         status = "Preparing a temporary model…"
         working = true
-        Cad.previewAssistant(plan.payload) { result ->
-            if (id != serial) return@previewAssistant
-            working = false
-            preview = result?.takeIf { current(plan.context) }
-            status = if (preview == null) "Preview unavailable. Your design is unchanged." else ""
+        job = scope.launch {
+            try {
+                val temp = CadWorker.phone.preview(plan.payload)
+                if (id != serial) return@launch
+                preview = temp.takeIf { current(plan.context) && (it.bodies.isNotEmpty() || it.sketches.isNotEmpty()) }
+                status = if (preview == null) "Preview unavailable. Your design is unchanged." else ""
+            } catch (e: CancellationException) { throw e }
+            catch (e: RequestFailure) { if (id == serial) status = e.display }
+            catch (_: Exception) { if (id == serial) status = "Could not preview these edits." }
+            finally { if (id == serial) { job = null; working = false } }
         }
     }
 
@@ -338,8 +354,30 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         val id = ++serial
         preview = null
         working = true
+        status = "Preparing approved edits…"
+        job = scope.launch {
+            var submitted = false
+            try {
+                val ticket = CadWorker.phone.prepare(plan.payload)
+                if (serial != id || !current(plan.context) || !canUseDesign || !Cad.foreground) {
+                    CadWorker.phone.discard(ticket)
+                    if (serial == id) status = "Nothing applied. Return to the unchanged design to apply."
+                    return@launch
+                }
+                // From here the normal edit queue owns the commit. It will check the stamp again.
+                job = null
+                commit(ticket,id,plan)
+                submitted = true
+            } catch (e: CancellationException) { throw e }
+            catch (e: RequestFailure) { if (id == serial) status = e.display }
+            catch (_: Exception) { if (id == serial) status = "Could not prepare this change." }
+            finally { if (!submitted && id == serial) { job = null; working = false } }
+        }
+    }
+
+    private fun commit(ticket: Long, id: Long, plan: Proposal) {
         status = "Applying approved edits…"
-        Cad.exec("assistant.apply", JSONObject(plan.payload), quiet = true) { r ->
+        Cad.exec("assistant.commit", JSONObject().put("ticket",ticket), quiet = true) { r ->
             if (id != serial) return@exec
             working = false
             if (r == null) {

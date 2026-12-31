@@ -26,7 +26,7 @@ internal class CadDraft {
     val progress get() = "$count checked stages · $size steps"
 
     fun failed() { needsRepair = true }
-    fun shorten() { limit = maxOf(2,limit / 2) }
+    fun shorten() { limit = if (limit>2) 2 else 1 }
 
     fun forProvider(): JSONObject {
         val out = JSONObject().put("facts",facts).put("next_step",size+1)
@@ -40,7 +40,7 @@ internal class CadDraft {
         // Keep new dimensions, program order and global reference numbers within a
         // bounded context. Never serialize the local envelope or native errors.
         val items = ArrayList<JSONObject>()
-        var available = 18000
+        var available = if (limit<=2) 6000 else 14000
         for (i in size-1 downTo 0) {
             val step = steps.getJSONObject(i)
             val chars = step.toString().length
@@ -83,7 +83,7 @@ internal class CadDraft {
             }
         }
         val proposal = CadTools.validate(JSONObject().put("steps",merged),info,book)
-        val note = input.optString("note").take(600)
+        val note = input.optString("note").take(240)
         return Candidate(proposal, keep + Stage(merged.length(),note),staged)
     }
 

@@ -102,7 +102,7 @@ jobs:
           GLUFORM_SCENE="$RUNNER_TEMP/test-scene.bin" gradle --no-daemon :app:testDebugUnitTest || {
             python3 - <<'PY'
           import glob,xml.etree.ElementTree as ET
-          for f in glob.glob("app/build/test-results/testDebugUnitTest/TEST-*AgentTest.xml"):
+          for f in glob.glob("app/build/test-results/testDebugUnitTest/TEST-*Agent*Test.xml"):
               for failure in ET.parse(f).findall(".//failure"):
                   print((failure.text or "")[:1800])
           PY
@@ -116,10 +116,10 @@ jobs:
           import glob, xml.etree.ElementTree as ET
           reports = [ET.parse(f).getroot() for f in glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml")]
           assert reports
-          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest"]:
+          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest", "AgentRecoveryTest"]:
               suite = next(r for r in reports if r.attrib['name'].split('.')[-1]==name)
               assert int(suite.attrib["tests"])>int(suite.attrib["skipped"])
-          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest','AgentTest'])
+          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest','AgentTest','AgentRecoveryTest'])
           print("JVM results", {k:sum(int(r.attrib[k]) for r in reports) for k in ["tests","failures","errors","skipped"]})
           PY
           test "${{ steps.tests.outcome }}" = success
@@ -141,25 +141,28 @@ jobs:
         working-directory: android
         run: |
           gradle --no-daemon :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-Agent-2-arm64.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-Agent-3-arm64.apk
           cd ..
-          apk=GLUform-Agent-2-arm64.apk
+          apk=GLUform-Agent-3-arm64.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --verbose --print-certs "$apk"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
-          grep -F "package: name='com.gluform.app.diagnostics.agent2'" "$RUNNER_TEMP/badging"
-          grep -F "application-label:'GLUform Agent 2'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.gluform.app.diagnostics.agent3'" "$RUNNER_TEMP/badging"
+          grep -F "application-label:'GLUform Agent 3'" "$RUNNER_TEMP/badging"
           unzip -p "$apk" lib/arm64-v8a/libcadbridge.so > "$RUNNER_TEMP/packaged.so"
           readelf -h "$RUNNER_TEMP/packaged.so" | grep 'AArch64'
           readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep Java_com_gluform
           readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep Java_com_gluform_app_engine_Native_assistantPreview
+          for symbol in assistantWork cancelAssistant recoveryCopy; do
+            readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep "Java_com_gluform_app_engine_Native_$symbol"
+          done
           grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/badging"
           sha256sum "$apk"
       - name: Upload verified GLUform debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: GLUform-Agent-2-arm64
-          path: GLUform-Agent-2-arm64.apk
+          name: GLUform-Agent-3-arm64
+          path: GLUform-Agent-3-arm64.apk
           if-no-files-found: error
           retention-days: 14
       - name: Upload the checked example design

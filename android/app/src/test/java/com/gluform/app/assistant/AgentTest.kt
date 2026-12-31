@@ -27,11 +27,11 @@ class AgentTest {
 
     @Test fun messagesControlsParallelUseAndRejectsPartialOrAmbiguousEdits() {
         val provider=Provider(Protocol.MESSAGES,Protocol.MESSAGES.example,"any","")
-        val input=JSONObject().put("stage_limit",12)
+        val input=JSONObject().put("stage_limit",8)
         val request=ModelApi.request(provider,emptyList(),"test",input,emptyList(),false,book,true)
         assertTrue(request.getJSONObject("tool_choice").getBoolean("disable_parallel_tool_use"))
         val schema=request.getJSONArray("tools").getJSONObject(0).getJSONObject("input_schema")
-        assertEquals(12,schema.getJSONObject("properties").getJSONObject("steps").getInt("maxItems"))
+        assertEquals(8,schema.getJSONObject("properties").getJSONObject("steps").getInt("maxItems"))
         val read=ModelApi.request(provider,emptyList(),"test",JSONObject(),emptyList(),true,book,true)
         assertFalse(read.has("tool_choice"))
         val edit=tool(stage(block))
@@ -233,7 +233,7 @@ class AgentTest {
                         }
                         5 -> {
                             assertEquals(4,draft.size)
-                            assertEquals(12,data.getInt("stage_limit"))
+                            assertEquals(2,data.getInt("stage_limit"))
                             messages(tool(stage(rout(65),rout(-30),note="Two pickup cavities")))
                         }
                         6 -> {

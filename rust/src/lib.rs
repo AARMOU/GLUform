@@ -42,7 +42,7 @@ pub fn execute(cmd: &str, params: &str) -> String {
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value, String> {
         if cmd.starts_with("assistant.") {
-            return with(|b| assistant::run(b, cmd, &params));
+            return assistant::run(cmd, &params);
         }
         let part = fusion::prepare(cmd, &mut params)?;
         let mut reply = with(|b| b.session.execute(cmd, &params).map_err(|e| e.to_string()))?;
@@ -60,6 +60,19 @@ pub fn execute(cmd: &str, params: &str) -> String {
         Ok(Err(e)) => json!({"ok": false, "error": e}).to_string(),
         Err(_) => json!({"ok": false, "error": "the engine failed on this command (internal error); the design is unchanged"}).to_string(),
     }
+}
+
+/// Write only the committed model to an app-owned recovery file. Saving a
+/// scratch session preserves the live path, dirty state, picks and revision.
+pub fn recovery_copy(path: &str) -> bool {
+    std::panic::catch_unwind(|| {
+        let mut source = with(|b| {
+            let mut copy = b.session.scratch();
+            copy.path = b.session.path.clone();
+            copy
+        });
+        source.execute("file.save_as",&json!({"path":path,"overwrite":true})).is_ok()
+    }).unwrap_or(false)
 }
 
 /// Session state the UI shows on every refresh.

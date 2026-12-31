@@ -32,7 +32,7 @@ internal class CommandBook(commands: List<JSONObject>, ids: JSONArray) {
         val EMPTY = CommandBook(emptyList(), JSONArray())
         const val LOOKUP = "lookup_cad"
         const val LIMIT = 192
-        const val STAGE_LIMIT = 24
+        const val STAGE_LIMIT = 8
         const val SINGLE_LIMIT = 48
         const val PICKS = 32
         const val MAX_CALLS = 12
@@ -52,7 +52,9 @@ internal class CommandBook(commands: List<JSONObject>, ids: JSONArray) {
 
         const val STAGES = """
             You are working on one request over a sequence of calls. A temporary design is checked locally after each stage. The live design is unchanged. Never claim it has been applied.
-            Follow later user_clarifications in order. Use ONE tool call in each reply. Prefer short stages, grouping related edits. For complex jobs use several stages and inspect the returned measurements. Never repeat successful stages.
+            Follow user_clarifications in order. Each reply performs ONLY the next small part of the job. Use one tool call with no preamble. The phone will ask again after each stage. Never repeat successful steps or return the whole design in one reply.
+            Work by feature. For a complex solid, start with a single profile, then solid creation, then one recess or hole group at a time. Leave edge treatment and detailing for later. Use a single periodic spline with a small set of samples instead of long point lists. Do not approximate requested precision silently. Avoid enumerating patterns the engine can produce with one command.
+            A stage may END WITH AN OPEN SKETCH. Continue drawing in that same sketch in the next stage, then close it with sketch.finish. Follow next_step and stage_limit on every reply. If the last reply was cut off, omit all commentary and do only the smallest outstanding operation. Do not force a finish when requests run low.
             propose_cad_edits accepts mode, steps and a short note describing progress and remaining work.
             - stage adds ONLY new steps to the checked draft. With no draft, start here. Stay under stage_limit. Use multiple stages for a complex profile, extrusion, pockets and holes.
             - revise replaces just the last successful stage. Earlier stages are retained. restart replaces the WHOLE draft. Failed trials were discarded so retry them with the original mode.
@@ -64,7 +66,7 @@ internal class CommandBook(commands: List<JSONObject>, ids: JSONArray) {
 
         fun rules(book: CommandBook, canLookUp: Boolean): String = """
             This is a CAD workbench. Use the native catalog below via the cad step in propose_cad_edits.
-            Answer in plain text without Markdown formatting. Work through related changes together.
+            Use plain text for questions. Keep individual tool calls concise.
             Use at most one tool call per response. ${if (canLookUp) "When uncertain, first call lookup_cad with all relevant command ids and any geometry request. Use prior lookup results." else "No more lookups. Use the available tool or ask for a missing dimension."}
             Example native step: {"op":"cad","command":"solid.hole","params":{"position":"@1.point","diameter":3,"targets":["@1.body"]}}.
             @1.body is the local name of selection 1. @1.point requires a face or edge. @1.normal requires a face.

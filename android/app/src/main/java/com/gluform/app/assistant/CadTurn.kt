@@ -16,7 +16,8 @@ internal class CadTurn(
     private val allowFollowups: Boolean,
     private val valid: () -> Boolean,
     private val native: suspend (String, String) -> JSONObject,
-    private val progress: (String) -> Unit
+    private val progress: (String) -> Unit,
+    private val report: (String,String) -> Unit = {_,_ ->}
 ) {
     private fun checkCurrent() {
         if (!valid()) throw RequestFailure("Design or selection changed. Send again with the current picks.")
@@ -82,23 +83,50 @@ internal class CadTurn(
             .put("command_help",book.describe(names))
     }
 
+    // Only split a COMPLETE, validated batch after the CAD engine identifies
+    // a later bad step. Re-check its prefix independently on a fresh scratch copy.
+    // Never try to parse or keep fragments of truncated JSON.
+    private suspend fun isolate(draft: CadDraft, edits: JSONObject, advice: JSONObject): Int {
+        if (edits.optString("mode","stage")!="stage") return 0
+        val ops = edits.optJSONArray("steps") ?: return 0
+        val take = advice.optInt("failed_step") - draft.size - 1
+        if (take !in 1 until ops.length()) return 0
+        val prefix = JSONArray()
+        val rest = JSONArray()
+        for (i in 0 until ops.length()) (if (i<take) prefix else rest).put(ops.getJSONObject(i))
+        val input = JSONObject().put("mode","stage").put("steps",prefix).put("note","Checked prefix. Repair next operation.")
+        val part = try { draft.candidate(input,info,book,true) } catch (_: Exception) { return 0 }
+        checkCurrent()
+        val probe = native("assistant.stage",envelope(part.plan).toString())
+        checkCurrent()
+        if (!probe.optBoolean("ok")) return 0
+        draft.accept(part,probe.getJSONObject("result"))
+        advice.remove("previous_proposal")
+        advice.put("message","The prefix is now in the draft. Repair only the first remaining step. Subsequent steps still need separate checks.")
+            .put("remaining",rest.toString().take(4000))
+        return take
+    }
+
     suspend fun run(context: JSONObject, draft: CadDraft = CadDraft(),
                     ask: suspend (Int, Boolean, JSONObject) -> Reply): TurnResult {
         val agent = allowFollowups && !readOnly
         val rounds = if (agent) CommandBook.MAX_CALLS else 1
         var failures = 0
+        var cutoffs = 0
         var lastReason = "Request limit reached."
         if (readOnly && info.shareSummary && info.shareSelection && info.targets.size == 1) {
             progress("Measuring the selected body…")
             context.put("measurement",geometry(null,Lookup(emptyList(),1,"measure",0)))
         }
         fun pause(reason: String, round: Int): TurnResult {
-            if (draft.count == 0) throw RequestFailure(reason)
+            report("ai.pause","round=$round stages=${draft.count} steps=${draft.size} cutoffs=$cutoffs")
+            if (draft.count == 0 && !(agent && cutoffs>=2)) throw RequestFailure(reason)
             return TurnResult(reason,null,round,true)
         }
         for (round in 1..rounds) {
             checkCurrent()
-            val more = round < rounds
+            val more = round < rounds && cutoffs==0
+            report("ai.round","round=$round stages=${draft.count} steps=${draft.size} stageLimit=${draft.limit} sketchOpen=${draft.inSketch}")
             if (agent) {
                 context.put("stage_limit",draft.limit).put("requests_left_including_this",rounds-round+1)
                 if (draft.count > 0) context.put("draft",draft.forProvider())
@@ -107,9 +135,16 @@ internal class CadTurn(
                 checkCurrent()
                 if (e.repair == null) return pause(e.display,round)
                 if (e.shorter) draft.shorten()
+                if (e.truncated) {
+                    cutoffs++
+                    // Re-send a compact checkpoint and drop old lookup pages.
+                    context.remove("requested_references")
+                }
                 context.put("retry",JSONObject().put("message",e.repair))
                 failures++
-                if (!more || failures >= 4) return pause(e.display,round)
+                report("ai.retry","round=$round failures=$failures cutoffs=$cutoffs stageLimit=${draft.limit}")
+                if (cutoffs>=2) return pause("Two replies reached the output limit without progress. Automatic retries stopped. Continue will request one step.",round)
+                if (round==rounds || failures >= 4) return pause(e.display,round)
                 lastReason = e.display
                 progress(if (e.shorter) "Retrying with fewer steps…" else "Retrying a single tool call…")
                 continue
@@ -136,6 +171,7 @@ internal class CadTurn(
             val finish = agent && edits.optString("mode") == "finish"
             if (finish && edits.optJSONArray("steps")?.length()==0 && draft.ready &&
                 edits.keys().asSequence().all { it in setOf("steps","mode","note") }) {
+                report("ai.review","round=$round stages=${draft.count} steps=${draft.size}")
                 val message = reply.answer.ifBlank { edits.optString("note").take(600) }
                 return TurnResult(message,draft.last,round)
             }
@@ -148,7 +184,9 @@ internal class CadTurn(
             checkCurrent()
             if (candidate != null && trial != null && trial.optBoolean("ok")) {
                 val plan = draft.accept(candidate,trial.getJSONObject("result"))
+                report("ai.stage","round=$round state=checked stages=${draft.count} steps=${draft.size}")
                 if (!candidate.staged) return TurnResult(reply.answer,plan,round)
+                cutoffs = 0
                 failures = 0
                 lastReason = "Request limit reached. Continue to inspect or finish the draft."
                 context.remove("retry")
@@ -158,8 +196,16 @@ internal class CadTurn(
                 continue
             }
             failures++
-            if (!finish) draft.failed()
             val advice = diagnostic(trial,edits)
+            val retained = if (candidate?.staged==true && trial!=null) isolate(draft,edits,advice) else 0
+            if (retained>0) {
+                context.remove("requested_references")
+                cutoffs=0
+                failures=0
+                draft.shorten()
+            }
+            if (!finish) draft.failed()
+            report("ai.stage","round=$round state=rejected failedStep=${advice.optInt("failed_step",-1)} retained=$retained steps=${draft.size}")
             lastReason = if (finish) {
                 when {
                     draft.inSketch -> "The sketch is still open. Add sketch.finish before finishing."
@@ -174,7 +220,7 @@ internal class CadTurn(
             // Keep correction context on the final attempt too, so Continue knows
             // exactly which stage to repair. Only sanitized text enters chat history.
             context.put("retry",if (finish) JSONObject().put("message",lastReason) else advice)
-            if (!more || failures >= 4) return pause(lastReason,round)
+            if (round==rounds || failures >= 4) return pause(lastReason,round)
             progress("Keeping checked work and correcting this stage…")
         }
         return pause(lastReason,rounds)

@@ -1,6 +1,6 @@
 # GLUform Assistant for Android
 
-The **GLUform Agent 2** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). This build installs beside GLUform CAD Agent and GLUform Assistant Test. Save the design as a new `.sc` file from the old app, open the copy here, and set up the model again. The apps have separate storage and settings.
+The **GLUform Agent 3** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). This build installs beside Agent 2 and the earlier test apps. Save the design as a new `.sc` file from the old app, open the copy here, and set up the model again. The apps have separate storage and settings.
 
 ## Connect a model
 
@@ -27,9 +27,9 @@ Use a model with native tool calling for edits. Use a vision-capable model for p
 
 ### Automatic stages
 
-With **Auto** on, the model can add a stage, revise its most recent stage, start over, or finish after reviewing the checked result. One stage has up to 24 operations. GLUform replays the whole draft against the original design on a temporary copy, returning numerical measurements and references to new geometry. A sketch can stay open between stages. It has to be closed before final review.
+With **Auto** on, the model can add a stage, revise its most recent stage, start over, or finish after reviewing the checked result. One stage starts with up to eight operations. The agent gets a fresh checkpoint after each stage. GLUform replays the whole draft against the original design on a temporary copy, returning numerical measurements and references to new geometry. A sketch can stay open between stages. It has to be closed before final review.
 
-If a response gets cut off, GLUform rejects the partial edits and requests a smaller stage. A failed trial leaves the previous draft in place. Overlapping edit calls are rejected together. The app can answer up to four read-only lookups together. Each Send or Continue stops after 12 provider calls, four unsuccessful correction attempts, or the time limit. If a draft exists you can add details and tap **Continue**, or **Discard**. When the sketch is closed, **Preview checked stages** shows the paused draft without letting it apply. Stopping a request can preserve successfully checked stages. A draft exists only in memory and is lost on app shutdown, document change or New chat. **Apply** still requires approval and the whole sequence can be undone at once.
+If a response gets cut off, GLUform discards all its edits. Auto tries a smaller stage of up to two operations once within the remaining budget. A second cutoff without progress pauses the draft. **Continue** requests one operation at a time. When a complete batch fails at a known later step, GLUform can check the earlier steps independently and keep them in the draft for review. Truncated replies never enter the model. Overlapping edit calls are rejected together. The app can answer up to four read-only lookups together. Each Send or Continue stops after 12 provider calls, four unsuccessful correction attempts, or the time limit. If a draft exists you can add details and tap **Continue**, or **Discard**. When the sketch is closed, **Preview checked stages** shows the paused draft without letting it apply. Stopping a request can preserve successfully checked stages. A draft exists only in memory and is lost on app shutdown, document change or New chat. **Apply** still requires approval and the whole sequence can be undone at once.
 
 Tap **Auto** to use **Single request**. This limits each message to one provider call with a single complete proposal of up to 48 steps. Read only also uses one request.
 
@@ -46,6 +46,13 @@ The app intersects the native design command policy with the current engine regi
 A staged proposal can use up to 32 picks and 192 operations in total, subject to payload and geometry limits. A later step can use a previous step's result. The model can look up command parameters and request measurements or a page of up to 24 faces or edges for a shared pick. Commands use numbered references such as `@1.body`, `@1.point`, `@1.normal` and `@step.1.sketch`. Native parameters and references are checked locally. Trials run on a copy. Review the entire proposal, including which parts are affected. A successful trial means the engine accepted the steps. Verify that the dimensions, location and resulting shape meet your intent.
 
 The assistant cannot run scripts, operate the phone, choose files, export or send designs, change credentials or control the application's history. File operations and the final approval stay with you. Finish a sketch in progress before starting an AI request. An AI plan that opens a sketch must finish it within the proposal.
+
+## Output, diagnostics and recovery
+
+- Anthropic Messages and Responses default to 16,384 output tokens per reply. In **Settings** choose 4k, 6k, 8k, 16k or 32k to suit your provider. A higher maximum permits longer and potentially more expensive replies. Chat Completions keeps its provider-defined limit.
+- The AI computes temporary changes, previews and the preparation of approved edits on a dedicated worker. Stop requests cooperative cancellation. A 90-second native job timeout prevents further automatic work on a slow trial. Some calculations may take longer to stop. GLUform waits for the worker to finish before admitting another job.
+- Background autosave writes a copy of the committed design without replacing the current file, changing its revision or committing the AI draft. It still uses the usual recovery and file-open checks. If the app leaves the foreground while an approved edit is being prepared, return to the design and tap Apply again. Drafts stay in memory only.
+- The local diagnostics export includes AI round and stage counts, configured reply limit, reported token usage, stop category, HTTP status, timings, retries and CAD outcomes. Missing usage is recorded as -1. These AI events omit prompt text, credentials, images, provider hosts, model names, parameters, raw errors and response content. Review the full diagnostics export before sharing it.
 
 ## Data sent on Send
 

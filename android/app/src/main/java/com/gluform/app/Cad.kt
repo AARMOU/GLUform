@@ -10,8 +10,6 @@ import com.gluform.app.engine.Native
 import com.gluform.app.engine.Scene
 import com.gluform.app.assistant.DesignStamp
 import com.gluform.app.assistant.CommandBook
-import kotlin.coroutines.resume
-import kotlinx.coroutines.suspendCancellableCoroutine
 import com.gluform.app.gl.Camera
 import com.gluform.app.gl.FaceRef
 import com.gluform.app.gl.Overlay
@@ -48,6 +46,7 @@ enum class PickMode(val title: String) { AUTO("Auto"), FACE("Face"), BODY("Body"
 object Cad : ViewportHost {
     private val engine = Executors.newSingleThreadExecutor { r -> Thread(null, r, "engine", 64L shl 20) }
     private val main = Handler(Looper.getMainLooper())
+    internal var foreground = false
 
     var scene by mutableStateOf(Scene.EMPTY)
     private var cam by mutableStateOf(Camera())
@@ -198,7 +197,7 @@ object Cad : ViewportHost {
             }
             val r = runCatching { JSONObject(Native.execute(cmd, params.toString())) }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "failed") }
             stagedFusion?.delete() // The native Import feature now owns the model.
-            Diagnostics.event("engine.command.nativeResult", "name=" + cmd + " success=" + r.optBoolean("ok") + " error=" + (if (r.optBoolean("ok")) "" else r.optString("error")) + " durationMs=" + ((System.nanoTime() - begun) / 1000000.0))
+            Diagnostics.event("engine.command.nativeResult", "name=" + cmd + " success=" + r.optBoolean("ok") + " error=" + (if (r.optBoolean("ok")) "" else if (cmd.startsWith("assistant.")) "rejected" else r.optString("error")) + " durationMs=" + ((System.nanoTime() - begun) / 1000000.0))
             val snap = snapshot()
             main.post {
                 busy--
@@ -254,26 +253,16 @@ object Cad : ViewportHost {
 
     private fun tidy(e: String) = e.removePrefix("invalid parameters for ").replace(Regex("^`[a-z_.0-9]+`: "), "").replaceFirstChar { it.uppercase() }
 
-    /** Read or simulate on the same queue as edits. No snapshot, history or live pick changes. */
-    internal suspend fun assistantQuery(cmd: String, payload: String): JSONObject {
-        require(cmd == "assistant.check" || cmd == "assistant.geometry" || cmd == "assistant.stage")
-        return suspendCancellableCoroutine { waiter ->
-            engine.execute {
-                if (waiter.isActive) {
-                    val reply = runCatching { JSONObject(Native.execute(cmd, payload)) }
-                        .getOrElse { JSONObject().put("ok", false) }
-                    if (waiter.isActive) waiter.resume(reply)
-                }
-            }
-        }
-    }
-
-    /** Render a temporary model on the engine queue without replacing the live design or its picks. */
-    internal fun previewAssistant(payload: String, then: (Scene?) -> Unit) {
-        busy++
+    /** Queued after prior live edits, independent of the speculative CAD worker.
+     * Never publish an autosave as a document change or replace the live pick map. */
+    internal fun saveRecovery(file: java.io.File, then: (Boolean) -> Unit) {
+        val queued = System.nanoTime()
         engine.execute {
-            val result = runCatching { Native.assistantPreview(payload)?.let { Scene.parse(it) } }.getOrNull()
-            main.post { busy--; then(result?.takeIf { it.bodies.isNotEmpty() || it.sketches.isNotEmpty() }) }
+            val began = System.nanoTime()
+            Diagnostics.event("autosave.write.begin", "queueMs=${(began-queued)/1_000_000}")
+            val saved = runCatching { Native.recoveryCopy(file.absolutePath) }.getOrDefault(false)
+            Diagnostics.event("autosave.write.end","success=$saved elapsedMs=${(System.nanoTime()-began)/1_000_000}")
+            main.post { then(saved) }
         }
     }
 
