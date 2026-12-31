@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.gluform.app.engine.Native
 import com.gluform.app.engine.Scene
+import com.gluform.app.assistant.DesignStamp
 import com.gluform.app.gl.Camera
 import com.gluform.app.gl.FaceRef
 import com.gluform.app.gl.Overlay
@@ -38,7 +39,9 @@ class Placed(val u: Double, val v: Double, val ref: String? = null) {
     fun xy(): JSONArray = JSONArray().put(u).put(v)
 }
 
-/** App state and the single door to the engine. UI state lives on the main thread; the engine on its own. */
+enum class PickMode(val title: String) { AUTO("Auto"), FACE("Face"), BODY("Body"), EDGE("Edge") }
+
+/** UI state lives on the main thread. The engine runs on its own thread. */
 object Cad : ViewportHost {
     private val engine = Executors.newSingleThreadExecutor { r -> Thread(null, r, "engine", 64L shl 20) }
     private val main = Handler(Looper.getMainLooper())
@@ -51,6 +54,11 @@ object Cad : ViewportHost {
     var doc by mutableStateOf(JSONObject())
     var sketch by mutableStateOf<SketchInfo?>(null)
     var busy by mutableStateOf(0)
+    var importStage by mutableStateOf<String?>(null)
+    internal var design by mutableStateOf(DesignStamp(-1, -1))
+        private set
+    var pickMode by mutableStateOf(PickMode.AUTO)
+    internal var viewport: android.view.SurfaceView? = null
     var message by mutableStateOf<String?>(null)
     var lastError: String? = null
     private var revision = 0L; private var savedRevision = 0L
@@ -149,6 +157,10 @@ object Cad : ViewportHost {
         scene = s.scene; doc = s.doc; sketch = s.sketch
         Diagnostics.event("scene.apply", "prevSketch=" + wasSketch + " newSketch=" + s.sketch?.id + " bodies=" + s.scene.bodies.size + " sketches=" + s.scene.sketches.size + " activeLines=" + (s.scene.active?.lines?.size ?: 0))
         canUndo = s.status.optBoolean("can_undo"); canRedo = s.status.optBoolean("can_redo"); revision = s.status.optLong("revision"); dirty = revision != savedRevision
+        val stamp = DesignStamp(s.status.optLong("uid", -1L), s.status.optLong("revision", -1L))
+        if (stamp != design) selection.clear()
+        if (stamp.uid != design.uid) pickMode = PickMode.AUTO
+        design = stamp
         if (s.sketch == null) { skSel.clear(); placed.clear(); cursor = null } else skSel.removeAll { id -> s.sketch.points.none { it.id == id } && s.sketch.curves.none { it.id == id } && s.sketch.dims.none { it.id == id } }
         if (s.sketch != null && wasSketch != s.sketch.id) { sketchTool = "select"; lookAtSketch() }
         selection.removeAll { p -> s.scene.bodies.none { it.name == p.body } }
@@ -164,7 +176,8 @@ object Cad : ViewportHost {
     internal fun execStaged(cmd: String, params: JSONObject, quiet: Boolean = false,
         shouldExecute: () -> Boolean, stagedFusion: java.io.File?, then: (JSONObject?) -> Unit) {
         val begun = System.nanoTime()
-        Diagnostics.event("engine.command.begin", "name=" + cmd + " quiet=" + quiet + " params=" + Diagnostics.safeParams(params))
+        val logParams = if (cmd.startsWith("assistant.")) "[local edit]" else Diagnostics.safeParams(params)
+        Diagnostics.event("engine.command.begin", "name=" + cmd + " quiet=" + quiet + " params=" + logParams)
         busy++
         engine.execute {
             // A cancelled document open must not reach JNI or publish an obsolete snapshot.
@@ -218,16 +231,27 @@ object Cad : ViewportHost {
         }
     }
 
-    fun onEngine(work: () -> String?, then: (String?) -> Unit) {
+    fun onEngine(work: () -> String?, then: (String?) -> Unit) = onEngine(work, true, then)
+
+    internal fun onEngine(work: () -> String?, refresh: Boolean, then: (String?) -> Unit) {
         busy++
         engine.execute {
             val err = runCatching { work() }.getOrElse { it.message ?: "failed" }
-            val snap = snapshot()
-            main.post { busy--; apply(snap); then(err) }
+            val snap = if (refresh) snapshot() else null
+            main.post { busy--; if (snap != null) apply(snap); then(err) }
         }
     }
 
     private fun tidy(e: String) = e.removePrefix("invalid parameters for ").replace(Regex("^`[a-z_.0-9]+`: "), "").replaceFirstChar { it.uppercase() }
+
+    /** Render a temporary model on the engine queue without replacing the live design or its picks. */
+    internal fun previewAssistant(payload: String, then: (Scene?) -> Unit) {
+        busy++
+        engine.execute {
+            val result = runCatching { Native.assistantPreview(payload)?.let { Scene.parse(it) } }.getOrNull()
+            main.post { busy--; then(result?.takeIf { it.bodies.isNotEmpty() }) }
+        }
+    }
 
     fun undo() = exec("edit.undo")
     fun redo() = exec("edit.redo")
@@ -254,7 +278,13 @@ object Cad : ViewportHost {
             preview(sk)?.let { ov.addAll(it) }
         }
         Diagnostics.event("scene.publish", "bodies=" + scene.bodies.size + " sketches=" + scene.sketches.size + " activeLines=" + (scene.active?.lines?.size ?: 0) + " overlayCount=" + ov.size + " view=" + viewW + "x" + viewH + " cameraDistance=" + cam.distance + " tool=" + sketchTool + " placements=" + placed.size)
-        onFrame?.invoke(RenderState(scene, cam, faces, ov, shaded, edges, grid, xray, density, light))
+        val bodyNames = selection.filter { it.kind == "body" }.mapTo(linkedSetOf()) { it.body }
+        form?.let { f ->
+            for (fd in f.tool.fields) if (fd.kind == Kind.BODY || fd.kind == Kind.BODIES) {
+                bodyNames.addAll(f.list(fd.key))
+            }
+        }
+        onFrame?.invoke(RenderState(scene, cam, faces, ov, shaded, edges, grid, xray, density, light, bodyNames))
     }
 
     private fun world(sk: com.gluform.app.engine.SketchView, uv: DoubleArray): FloatArray {
@@ -485,15 +515,42 @@ object Cad : ViewportHost {
             return
         }
         val r = cam.ray(x, y, viewW, viewH)
+        val atTap = design
+        val mode = pickMode
+        val currentForm = form
         val tolK = if (cam.perspective) 14 * density * 2 * tan(cam.fov / 2) / viewH else 0.0
         val tol0 = if (cam.perspective) 0.0 else 14 * density * px()
         engine.execute {
             val j = runCatching { JSONObject(Native.pick(r[0], r[1], r[2], r[3], r[4], r[5], tol0, tolK)) }.getOrDefault(JSONObject())
-            main.post { picked(j) }
+            main.post { if (design == atTap && mode == pickMode && form === currentForm) picked(j) }
         }
     }
 
     private fun arr3(a: JSONArray) = doubleArrayOf(a.getDouble(0), a.getDouble(1), a.getDouble(2))
+
+    /** A browser body selection identifies a solid by name and has no measurement point. */
+    fun pickBody(name: String): Boolean {
+        val field = form?.activeField()
+        if (busy > 0 || sketch != null || (form != null && field?.kind != Kind.BODY && field?.kind != Kind.BODIES)) {
+            message = "Finish the current tool or activate a body field first."
+            return false
+        }
+        if (scene.bodies.singleOrNull { it.name == name } == null) {
+            message = "Show the body in the viewport before picking it."
+            return false
+        }
+        val p = Pick("body", name, -1, DoubleArray(3))
+        if (field != null) {
+            form?.addPick(field, p)
+        } else {
+            measure = false
+            pickMode = PickMode.BODY
+            val index = selection.indexOfFirst { it.kind == "body" && it.body == name }
+            if (index >= 0) selection.removeAt(index) else selection.add(p)
+        }
+        push()
+        return true
+    }
 
     private fun picked(j: JSONObject) {
         val f = form; val want = f?.activeField()
@@ -520,7 +577,13 @@ object Cad : ViewportHost {
             } ?: return
             f.addPick(want, p); push(); return
         }
-        val p = (if (measure) vertex() else null) ?: edge() ?: face()
+        val p = when {
+            measure -> vertex() ?: edge() ?: face()
+            pickMode == PickMode.FACE -> face()
+            pickMode == PickMode.EDGE -> edge()
+            pickMode == PickMode.BODY -> (face() ?: edge())?.let { Pick("body", it.body, -1, it.point) }
+            else -> edge() ?: face()
+        }
         if (p == null) { selection.clear(); push(); return }
         val same = selection.indexOfFirst { it.kind == p.kind && it.body == p.body && it.index == p.index && (p.kind != "vertex" || it.point.contentEquals(p.point)) }
         if (same >= 0) selection.removeAt(same) else selection.add(p)

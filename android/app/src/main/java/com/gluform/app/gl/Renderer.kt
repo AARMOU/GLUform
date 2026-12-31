@@ -21,6 +21,7 @@ class RenderState(
     val faces: List<FaceRef> = emptyList(), val overlays: List<Overlay> = emptyList(),
     val shaded: Boolean = true, val edges: Boolean = true, val grid: Boolean = true, val xray: Boolean = false,
     val density: Float = 2f, val light: Boolean = false,
+    val selectedBodies: Set<String> = emptySet(),
 )
 
 class Renderer : GLSurfaceView.Renderer {
@@ -78,7 +79,8 @@ class Renderer : GLSurfaceView.Renderer {
                 if ((pass == 1) != glass) continue
                 val a = if (st.xray) 0.35f else max(0.15f, g.opacity)
                 if (glass) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDepthMask(false) }
-                glUniform4f(cl, g.color[0], g.color[1], g.color[2], a)
+                if (g.name in st.selectedBodies) glUniform4f(cl, 0.08f, 0.76f, 0.95f, a)
+                else glUniform4f(cl, g.color[0], g.color[1], g.color[2], a)
                 glBindVertexArray(g.vao); glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, 0)
                 if (glass) { glDisable(GL_BLEND); glDepthMask(true) }
             }

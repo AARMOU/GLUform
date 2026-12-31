@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::fs;
 
+// All tests in this binary exercise the same live bridge and history.
+static LIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run(cmd: &str, args: Value) -> Value {
     serde_json::from_str(&execute(cmd, &args.to_string())).unwrap()
 }
@@ -41,6 +44,7 @@ fn no_leaks(dir: &Path) {
 }
 #[test]
 fn archive_to_editable_solid_and_saved_design() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     // The CI workflow materializes four fixed, checksum-verified public test archives.
     let fixtures = PathBuf::from(std::env::var_os("GLUFORM_F3D_FIXTURES").expect("point GLUFORM_F3D_FIXTURES at the test fixtures"));
     let work = tempfile::tempdir().unwrap();
@@ -97,6 +101,7 @@ fn archive_to_editable_solid_and_saved_design() {
 }
 #[test]
 fn read_real_fusion_solids() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let fixtures = PathBuf::from(std::env::var_os("GLUFORM_F3D_FIXTURES").unwrap());
     let work=tempfile::tempdir().unwrap();
     for stem in ["joint_revolute_angle_offset_limits","extrude_two_sided_signs"] {
@@ -123,4 +128,94 @@ fn read_real_fusion_solids() {
         }
         no_leaks(work.path());
     }
+}
+
+fn stamp() -> Value {
+    let status: Value = serde_json::from_str(&cadbridge::status()).unwrap();
+    json!({"uid":status["uid"], "revision":status["revision"]})
+}
+
+#[test]
+fn assistant_preview_and_one_undo_per_message() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    let baseline = stamp();
+    let mut plan = baseline.clone();
+    plan["targets"] = json!([]);
+    plan["steps"] = json!([
+        {"op":"box","length":10,"width":10,"height":10,"x":0,"y":0,"z":0},
+        {"op":"box","length":4,"width":8,"height":6,"x":30,"y":0,"z":0}
+    ]);
+    let bytes = cadbridge::assistant::preview(&plan.to_string()).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+    assert_eq!(baseline, stamp());
+    assert!(sizes().is_empty());
+    for bad in [json!({"op":"doc.open","path":"fake.sc"}), json!({"op":"sphere","diameter":-1,"x":0,"y":0,"z":0})] {
+        let mut invalid = plan.clone();
+        invalid["steps"][1] = bad;
+        assert_eq!(run("assistant.apply", invalid)["ok"], false);
+        assert_eq!(baseline, stamp());
+        assert!(sizes().is_empty());
+    }
+    ok("assistant.apply", plan.clone());
+    assert_eq!(sizes().len(), 2);
+    assert_eq!(with(|b| b.session.undo.len()), 1);
+    assert_eq!(run("assistant.apply", plan.clone())["ok"], false);
+    assert_eq!(run("assistant.undo", baseline)["ok"], false);
+    assert_eq!(sizes().len(), 2);
+    ok("assistant.undo", stamp());
+    assert!(sizes().is_empty());
+    ok("edit.redo", json!({}));
+    assert_eq!(sizes().len(), 2);
+    reset();
+    plan["revision"] = stamp()["revision"].clone();
+    assert_eq!(run("assistant.apply", plan)["ok"], false, "stale document identity");
+    assert!(sizes().is_empty());
+}
+
+#[test]
+fn assistant_pick_and_pull_imported_face() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let fixtures = PathBuf::from(std::env::var_os("GLUFORM_F3D_FIXTURES").unwrap());
+    let work = tempfile::tempdir().unwrap();
+    let original = fs::read(fixture(&fixtures, "generated_unit_cube")).unwrap();
+    let part = fixture(work.path(), "cube");
+    fs::write(&part, &original).unwrap();
+    reset();
+    ok("doc.open", json!({"path":part}));
+    let baseline = stamp();
+    let depth = with(|b| b.session.undo.len());
+    let (body, lo, hi) = bounds().remove(0);
+    let origin = [(lo[0]+hi[0])/2.0, (lo[1]+hi[1])/2.0, hi[2]+10.0];
+    let ray = || -> Value {
+        let hit = cadbridge::pick(origin, [0.0, 0.0, -1.0], 0.01, 0.0);
+        serde_json::from_str::<Value>(&hit).unwrap()["face"].clone()
+    };
+    let _ = cadbridge::scene();
+    let face = ray();
+    assert_eq!(face["body"], body);
+    let mut plan = baseline.clone();
+    plan["targets"] = json!([{"kind":"face","body":body,"point":face["point"]}]);
+    plan["steps"] = json!([{"op":"pull_face","target":1,"distance":2}]);
+    let preview = cadbridge::assistant::preview(&plan.to_string()).unwrap();
+    assert!(preview.len() > 12);
+    assert_eq!(ray(), face, "preview replaced the live picking mesh");
+    assert_eq!(stamp(), baseline);
+    assert!((sizes()[0][2] - 10.0).abs() < 0.001);
+    // The first step can run. The second references a point far away from the selected solid.
+    let mut failed = plan.clone();
+    failed["targets"][0]["point"] = json!([90000,90000,90000]);
+    failed["steps"] = json!([
+        {"op":"box","length":1,"width":2,"height":3,"x":30,"y":0,"z":0},
+        {"op":"pull_face","target":1,"distance":2}
+    ]);
+    assert_eq!(run("assistant.apply", failed)["ok"], false);
+    assert_eq!(stamp(), baseline);
+    assert_eq!(sizes().len(), 1);
+    assert_eq!(with(|b| b.session.undo.len()), depth);
+    ok("assistant.apply", plan);
+    assert!((sizes()[0][2] - 12.0).abs() < 0.001);
+    ok("assistant.undo", stamp());
+    assert!((sizes()[0][2] - 10.0).abs() < 0.001);
+    assert_eq!(fs::read(&part).unwrap(), original);
 }

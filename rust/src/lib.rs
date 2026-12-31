@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 pub mod jni_glue;
+pub mod assistant;
 mod fusion;
 
 type Mesh = solidcraft_engine::geom::Mesh;
@@ -39,6 +40,9 @@ pub fn execute(cmd: &str, params: &str) -> String {
         Err(e) => return json!({"ok": false, "error": format!("bad parameters: {e}")}).to_string(),
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value, String> {
+        if matches!(cmd, "assistant.apply" | "assistant.undo") {
+            return with(|b| assistant::run(b, cmd, &params));
+        }
         let part = fusion::prepare(cmd, &mut params)?;
         let mut reply = with(|b| b.session.execute(cmd, &params).map_err(|e| e.to_string()))?;
         if let Some(part) = part {
@@ -62,6 +66,7 @@ pub fn status() -> String {
     with(|b| {
         let s = &b.session;
         json!({
+            "uid": s.uid,
             "revision": s.revision,
             "active_sketch": s.active_sketch,
             "can_undo": !s.undo.is_empty(),

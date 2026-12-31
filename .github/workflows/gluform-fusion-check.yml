@@ -1,4 +1,4 @@
-name: GLUform Fusion import checks
+name: GLUform Assistant and Fusion ARM64 checks
 on:
   push:
     branches: ['glu/fusion-import-20261230']
@@ -78,12 +78,38 @@ jobs:
 
       - name: Compile desktop bridge and Fusion tests
         working-directory: rust
-        run: cargo test --locked --profile fusion-ci --test fusion --no-run
+        run: cargo test --locked --profile fusion-ci --lib --test fusion --no-run
       - name: Exercise actual solid editing, recovery and rejection
         id: tests
         working-directory: rust
-        run: cargo test --locked --profile fusion-ci --test fusion -- --test-threads=1 --nocapture
+        run: |
+          cargo test --locked --profile fusion-ci --lib --test fusion -- --test-threads=1 --nocapture
+      - name: Import a 112 MiB Fusion archive through the native bridge
+        working-directory: rust
+        run: |
+          cargo build --locked --profile fusion-ci --bin cadhost
+          python3 tests/large_fusion.py "$GLUFORM_F3D_FIXTURES/generated_unit_cube.f3d" --cadhost target/fusion-ci/cadhost
 
+      - name: Generate real renderer fixture and run all Android JVM tests
+        run: |
+          cd rust
+          printf '[{"command":"solid.box","params":{"length":60,"width":30,"height":10}},{"command":"sketch.create","params":{"plane":"XY"}},{"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[20,10]}},{"command":"@scenefile","path":"%s/test-scene.bin"}]' "$RUNNER_TEMP" > "$RUNNER_TEMP/scene.json"
+          cargo run --locked --profile fusion-ci --bin cadhost -- run "$RUNNER_TEMP/scene.json"
+          cd ../android
+          GLUFORM_SCENE="$RUNNER_TEMP/test-scene.bin" gradle --no-daemon :app:testDebugUnitTest
+      - name: Verify JVM suite and require all Fusion tests
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          reports = [ET.parse(f).getroot() for f in glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml")]
+          assert reports
+          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest"]:
+              suite = next(r for r in reports if r.attrib['name'].split('.')[-1]==name)
+              assert int(suite.attrib["tests"])>int(suite.attrib["skipped"])
+          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest'])
+          print("JVM results", {k:sum(int(r.attrib[k]) for r in reports) for k in ["tests","failures","errors","skipped"]})
+          PY
+          test "${{ steps.tests.outcome }}" = success
       - name: Build the optimized Android ARM64 bridge with Fusion support
         working-directory: rust
         run: |
@@ -98,45 +124,28 @@ jobs:
           stat --format=%s "$so"
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a/
           cp "$so" ../android/app/src/main/jniLibs/arm64-v8a/
-      - name: Generate real renderer fixture and run all Android JVM tests
-        run: |
-          cd rust
-          printf '[{"command":"solid.box","params":{"length":60,"width":30,"height":10}},{"command":"sketch.create","params":{"plane":"XY"}},{"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[20,10]}},{"command":"@scenefile","path":"%s/test-scene.bin"}]' "$RUNNER_TEMP" > "$RUNNER_TEMP/scene.json"
-          cargo run --locked --profile fusion-ci --bin cadhost -- run "$RUNNER_TEMP/scene.json"
-          cd ../android
-          GLUFORM_SCENE="$RUNNER_TEMP/test-scene.bin" gradle --no-daemon :app:testDebugUnitTest
-      - name: Verify JVM suite and require all Fusion tests
-        run: |
-          python3 - <<'PY'
-          import glob, xml.etree.ElementTree as ET
-          reports = [ET.parse(f).getroot() for f in glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml")]
-          assert reports
-          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest"]:
-              suite = next(r for r in reports if r.attrib['name'].split('.')[-1]==name)
-              assert int(suite.attrib["tests"])>int(suite.attrib["skipped"])
-          print("JVM results", {k:sum(int(r.attrib[k]) for r in reports) for k in ["tests","failures","errors","skipped"]})
-          PY
-          test "${{ steps.tests.outcome }}" = success
       - name: Assemble and verify a separate debug install
         working-directory: android
         run: |
           gradle --no-daemon :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-F3D-arm64.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-Assistant-arm64.apk
           cd ..
-          apk=GLUform-F3D-arm64.apk
+          apk=GLUform-Assistant-arm64.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --verbose --print-certs "$apk"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
-          grep -F "package: name='com.gluform.app.diagnostics.f3d'" "$RUNNER_TEMP/badging"
-          grep -F "application-label:'GLUform F3D Test'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.gluform.app.diagnostics.assistant'" "$RUNNER_TEMP/badging"
+          grep -F "application-label:'GLUform Assistant Test'" "$RUNNER_TEMP/badging"
           unzip -p "$apk" lib/arm64-v8a/libcadbridge.so > "$RUNNER_TEMP/packaged.so"
           readelf -h "$RUNNER_TEMP/packaged.so" | grep 'AArch64'
           readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep Java_com_gluform
+          readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep Java_com_gluform_app_engine_Native_assistantPreview
+          grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/badging"
           sha256sum "$apk"
       - name: Upload verified GLUform debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: GLUform-F3D-arm64
-          path: GLUform-F3D-arm64.apk
+          name: GLUform-Assistant-arm64
+          path: GLUform-Assistant-arm64.apk
           if-no-files-found: error
           retention-days: 14

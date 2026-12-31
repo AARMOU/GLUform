@@ -26,6 +26,17 @@ pub extern "system" fn Java_com_gluform_app_engine_Native_status<'a>(mut env: JN
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gluform_app_engine_Native_assistantPreview<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, params: JString<'a>,
+) -> jbyteArray {
+    let input = text(&mut env, &params);
+    let Ok(Ok(bytes)) = std::panic::catch_unwind(|| crate::assistant::preview(&input)) else {
+        return std::ptr::null_mut();
+    };
+    env.byte_array_from_slice(&bytes).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_gluform_app_engine_Native_scene<'a>(env: JNIEnv<'a>, _: JClass<'a>) -> jbyteArray {
     let bytes = crate::scene();
     env.byte_array_from_slice(&bytes).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())

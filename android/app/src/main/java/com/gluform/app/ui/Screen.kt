@@ -31,6 +31,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.gluform.app.*
+import com.gluform.app.assistant.AssistantController
+import com.gluform.app.assistant.AssistantPanel
+import com.gluform.app.assistant.rememberAssistant
 import com.gluform.app.gl.CadView
 import com.gluform.app.gl.Camera
 import com.gluform.app.gl.Renderer
@@ -90,6 +93,7 @@ fun App(files: FileOps) {
         surfaceVariant = Color(0xFF262A32), secondaryContainer = Color(0xFF3A3220), onSecondaryContainer = Color(0xFFFFDDA8), primaryContainer = Color(0xFF4A3510),
     )
     MaterialTheme(colorScheme = scheme) {
+        val assistant = rememberAssistant()
         Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             BoxWithConstraints {
                 val compact = ViewportLayout.useCompactLayout(maxWidth.value)
@@ -98,22 +102,30 @@ fun App(files: FileOps) {
                     if (Cad.form != null || Cad.sketch != null) Ui.inspectorExpanded = true
                     Diagnostics.event("ui.inspector.auto", "expanded=" + Ui.inspectorExpanded + " activeSketch=" + (Cad.sketch?.id ?: -1) + " form=" + (Cad.form != null))
                 }
-                Column(Modifier.fillMaxSize()) {
-                    TopBar(files, compact)
-                    Ribbon()
+                val chat = assistant.visible
+                val beside = maxWidth >= 840.dp || (maxWidth >= 680.dp && maxHeight < 530.dp)
+                val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+                val short = maxHeight < 460.dp || typing
+                Column(Modifier.fillMaxSize().then(if (chat) Modifier.imePadding() else Modifier)) {
+                    TopBar(files, compact, assistant)
+                    if (!chat) Ribbon()
                     Row(Modifier.weight(1f)) {
-                        if (Ui.leftOpen && !compact) LeftPanel(Modifier.width(ViewportLayout.LEFT_PANEL_WIDTH_DP.dp).fillMaxHeight())
-                        Box(Modifier.weight(1f).fillMaxHeight()) {
-                            Viewport()
-                            if (Ui.leftOpen && compact) LeftPanel(
-                                Modifier.width(ViewportLayout.LEFT_PANEL_WIDTH_DP.dp).fillMaxHeight().align(Alignment.CenterStart),
-                                onDismiss = { Ui.leftOpen = false }
-                            )
-                            if (compact) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) { CompactInspector() }
+                        if (!chat && Ui.leftOpen && !compact) LeftPanel(Modifier.width(ViewportLayout.LEFT_PANEL_WIDTH_DP.dp).fillMaxHeight())
+                        Column(Modifier.weight(1f).fillMaxHeight()) {
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                Viewport()
+                                if (!chat && Ui.leftOpen && compact) LeftPanel(
+                                    Modifier.width(ViewportLayout.LEFT_PANEL_WIDTH_DP.dp).fillMaxHeight().align(Alignment.CenterStart),
+                                    onDismiss = { Ui.leftOpen = false }
+                                )
+                                if (!chat && compact) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) { CompactInspector() }
+                            }
+                            if (chat && !beside) AssistantPanel(assistant, Modifier.fillMaxWidth().fillMaxHeight(if (short) 0.88f else 0.57f))
                         }
-                        if (!compact) RightPanel(Modifier.width(ViewportLayout.RIGHT_PANEL_WIDTH_DP.dp).fillMaxHeight())
+                        if (chat && beside) AssistantPanel(assistant, Modifier.width(380.dp).fillMaxHeight())
+                        if (!chat && !compact) RightPanel(Modifier.width(ViewportLayout.RIGHT_PANEL_WIDTH_DP.dp).fillMaxHeight())
                     }
-                    Timeline()
+                    if (!chat) Timeline()
                 }
                 Dialogs(files)
             }
@@ -122,10 +134,23 @@ fun App(files: FileOps) {
 }
 
 @Composable
-private fun TopBar(files: FileOps, compact: Boolean) {
+private fun TopBar(files: FileOps, compact: Boolean, assistant: AssistantController) {
     Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
         Row(Modifier.fillMaxWidth().height(48.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { Ui.leftOpen = !Ui.leftOpen }) { Text("☰", fontSize = 18.sp) }
+            TextButton(onClick = { assistant.visible = false; Ui.leftOpen = !Ui.leftOpen }) { Text("☰", fontSize = 18.sp) }
+            TextButton(onClick = {
+                if (assistant.visible) assistant.visible = false else {
+                    Cad.measure = false
+                    assistant.show()
+                }
+            }) {
+                Text(when {
+                    assistant.visible -> "Hide AI"
+                    assistant.pending != null -> "AI • Review"
+                    assistant.working -> "AI …"
+                    else -> "AI"
+                })
+            }
             Menu("File") { close ->
                 Item("New design") { close(); Cad.newDesign(); files.let { } }
                 Item("Open…  (.sc, F3D, STEP, STL, 3MF, OBJ, IGES, DXF)") { close(); files.open() }
@@ -206,6 +231,20 @@ private fun Ribbon() {
             Column {
                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (Cad.form == null && !Cad.measure && Cad.scene.bodies.isNotEmpty()) {
+                        Menu("Pick · " + Cad.pickMode.title) { close ->
+                            for (mode in PickMode.entries) Item(mode.title) {
+                                close(); Cad.pickMode = mode
+                            }
+                        }
+                        if (Cad.selection.singleOrNull()?.kind == "face") {
+                            Button(onClick = { openTool("presspull") }) { Text("Press / Pull") }
+                        }
+                        if (Cad.selection.isNotEmpty()) {
+                            TextButton(onClick = { openTool("move") }) { Text("Move / Copy") }
+                            TextButton(onClick = { Cad.selection.clear(); Cad.push() }) { Text("Clear") }
+                        }
+                    }
                     for (g in Tools.groups) FilterChip(
                         selected = Ui.toolGroup == g, onClick = { Ui.toolGroup = g },
                         label = { Text(g) }, modifier = Modifier.heightIn(min = 40.dp)
@@ -284,12 +323,19 @@ private fun Viewport() {
     }) {
         AndroidView(factory = { ctx ->
             Cad.density = density
-            CadView(ctx, renderer, Cad).also { v -> Cad.onFrame = { st -> renderer.state = st; v.requestRender() }; Cad.push() }
-        }, modifier = Modifier.fillMaxSize(), onRelease = { Cad.onFrame = null })
+            CadView(ctx, renderer, Cad).also { v ->
+                Cad.viewport = v
+                Cad.onFrame = { st -> renderer.state = st; v.requestRender() }
+                Cad.push()
+            }
+        }, modifier = Modifier.fillMaxSize(), onRelease = { v ->
+            if (Cad.viewport === v) { Cad.viewport = null; Cad.onFrame = null }
+        })
         SketchOverlay()
         // status and hints
         Column(Modifier.align(Alignment.TopStart).padding(10.dp)) {
             val sk = Cad.sketch
+            Cad.importStage?.let { Pill(it, MaterialTheme.colorScheme.primaryContainer) }
             if (sk != null) {
                 val full = sk.dof == 0
                 Pill(if (full) "${sk.name} · fully constrained" else "${sk.name} · ${sk.dof} degrees of freedom" + if (sk.status != "solved") " · ${sk.status}" else "", if (full) Color(0xFF58B368) else MaterialTheme.colorScheme.surfaceVariant)

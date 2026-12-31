@@ -9,13 +9,26 @@ use cadmpeg_ir::{Codec, DecodeOptions};
 use cadmpeg_registry::{Format, build_encoder};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{self, Read, Write, Cursor};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use tempfile::TempDir;
 
 const MIB: u64 = 1024 * 1024;
-const MAX_ARCHIVE: u64 = 32 * MIB;
-const MAX_STEP: u64 = 96 * MIB;
+// The pinned F3D codec also caps the ZIP at 256 MiB and individual entries at 128 MiB.
+const MAX_ARCHIVE: u64 = 256 * MIB;
+const MAX_STEP: u64 = 256 * MIB;
+
+fn archive(path: &Path) -> Result<(File, u64), String> {
+    let mut file = File::open(path).map_err(|_| "Cannot read the Fusion archive.")?;
+    let info = file.metadata().map_err(|_| "Cannot check the Fusion archive size.")?;
+    if !info.is_file() || info.len() < 4 { return Err("Invalid Fusion archive.".into()); }
+    if info.len() > MAX_ARCHIVE { return Err("Fusion archive is over 256 MiB.".into()); }
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).map_err(|_| "Cannot read the Fusion archive.")?;
+    if &magic != b"PK\x03\x04" { return Err("Invalid Fusion archive.".into()); }
+    file.rewind().map_err(|_| "Cannot rewind the Fusion archive.")?;
+    Ok((file, info.len()))
+}
 
 struct Bounded<'a> { file: &'a mut File, remaining: u64 }
 impl Write for Bounded<'_> {
@@ -49,23 +62,23 @@ pub(crate) fn prepare(cmd: &str, parameters: &mut Value) -> Result<Option<Part>,
         return Err("Fusion files are import-only. Save a new .sc design.".into());
     }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let mut data = Vec::new();
-    let file = File::open(path).map_err(|_| "Cannot read the Fusion archive")?;
-    file.take(MAX_ARCHIVE + 1).read_to_end(&mut data).map_err(|_| "Cannot read the Fusion archive")?;
-    if data.len() as u64 > MAX_ARCHIVE { return Err("Fusion archive is over 32 MiB.".into()); }
-    if !data.starts_with(b"PK\x03\x04") { return Err("Invalid Fusion archive.".into()); }
-
+    // The decoder owns its root buffer. Read directly from the private staging file so the
+    // bridge doesn't hold another full-size Vec during decompression and geometry evaluation.
+    let (mut file, len) = archive(path)?;
+    let large = len > 32 * MIB;
     let policy = DecodePolicy {
         mode: DecodeMode::Strict,
         limits: ResourceLimits {
-            max_input_bytes: MAX_ARCHIVE, max_decompressed_bytes_total: 192 * MIB,
-            max_decompressed_bytes_per_expand: 96 * MIB, max_retained_bytes: 256 * MIB,
+            max_input_bytes: len,
+            max_decompressed_bytes_total: if large { 768 * MIB } else { 192 * MIB },
+            max_decompressed_bytes_per_expand: if large { 128 * MIB } else { 96 * MIB },
+            max_retained_bytes: if large { 768 * MIB } else { 256 * MIB },
             max_entities: 2_000_000, max_recursion_depth: 96,
         },
     };
-    let len = data.len() as u64;
-    let decoded = F3dCodec.decode(&mut Cursor::new(data), &DecodeOptions { depth: DecodeDepth::Geometry, policy })
-        .map_err(|_| "Cannot decode this Fusion design. Try a smaller, complete single-design archive.")?;
+    let decoded = F3dCodec.decode(&mut file, &DecodeOptions { depth: DecodeDepth::Geometry, policy })
+        .map_err(|_| "Cannot decode this Fusion design. Check for a damaged archive or oversized internal geometry.")?;
+    drop(file);
     let (model, report, fidelity) = decoded.into_parts();
     if !report.geometry_transferred() {
         return Err("This Fusion archive has no readable solid geometry.".into());
@@ -100,4 +113,23 @@ pub(crate) fn prepare(cmd: &str, parameters: &mut Value) -> Result<Option<Part>,
     }
     parameters["path"] = Value::String(step.to_str().ok_or("Invalid private cache path")?.to_owned());
     Ok(Some(Part { _stage: stage, notices }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_admission_is_bounded_before_decoding() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        temp.write_all(b"PK\x03\x04").unwrap();
+        for n in [32 * MIB + 1, 112 * MIB, 256 * MIB] {
+            temp.as_file().set_len(n).unwrap();
+            let (mut file, len) = archive(temp.path()).unwrap();
+            assert_eq!(len, n);
+            assert_eq!(file.stream_position().unwrap(), 0);
+        }
+        temp.as_file().set_len(256 * MIB + 1).unwrap();
+        assert!(archive(temp.path()).unwrap_err().contains("256 MiB"));
+    }
 }

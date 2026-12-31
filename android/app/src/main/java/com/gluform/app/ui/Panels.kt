@@ -52,7 +52,7 @@ fun LeftPanel(modifier: Modifier, onDismiss: (() -> Unit)? = null) {
                 Tab(Ui.leftTab == 1, onClick = { Ui.leftTab = 1 }, text = { Text("Parameters") })
             }
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 10.dp)) {
-                if (Ui.leftTab == 0) Browser() else Parameters()
+                if (Ui.leftTab == 0) Browser(onDismiss) else Parameters()
                 Spacer(Modifier.height(16.dp))
             }
         }
@@ -60,17 +60,34 @@ fun LeftPanel(modifier: Modifier, onDismiss: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun Browser() {
+private fun Browser(onPicked: (() -> Unit)?) {
     val bodies = arr(Cad.doc.optJSONArray("bodies")); val sketches = arr(Cad.doc.optJSONArray("sketches"))
     Head("Bodies (${bodies.size})")
     if (bodies.isEmpty()) Dim("No bodies yet.")
-    for (b in bodies) {
+    var query by remember(Cad.design.uid) { mutableStateOf("") }
+    if (bodies.size > 12) OutlinedTextField(query, { query = it }, singleLine = true,
+        label = { Text("Find body") }, modifier = Modifier.fillMaxWidth())
+    val filtered = if (bodies.size <= 12 || query.isBlank()) bodies
+        else bodies.filter { it.optString("name").contains(query.trim(), ignoreCase = true) }
+    // Keep the browser and the tool forms short even for imported assemblies.
+    var shown by remember(Cad.design.uid, query) { mutableStateOf(20) }
+    for (b in filtered.take(shown)) {
         val n = b.optString("name")
+        val selected = Cad.selection.any { it.kind == "body" && it.body == n }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = b.optBoolean("visible", true), onCheckedChange = { Cad.exec("browser.visibility", JSONObject().put("visible", it).put("items", JSONArray().put(n))) })
-            Text(n, Modifier.weight(1f).heightIn(min = 48.dp).clickable { Ui.ask = Ask.Prompt("Rename body", listOf("Name"), listOf(n)) { v -> Cad.exec("body.rename", JSONObject().put("body", n).put("name", v[0])) } }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(n, Modifier.weight(1f).heightIn(min = 48.dp).clickable {
+                if (Cad.pickBody(n)) onPicked?.invoke()
+            }.padding(vertical = 10.dp), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                color = if (selected) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+            TextButton(onClick = {
+                Ui.ask = Ask.Prompt("Rename body", listOf("Name"), listOf(n)) { v ->
+                    Cad.exec("body.rename", JSONObject().put("body", n).put("name", v[0]))
+                }
+            }) { Text("Rename", fontSize = 12.sp) }
         }
     }
+    if (shown < filtered.size) TextButton(onClick = { shown += 20 }) { Text("Show more · ${filtered.size - shown} left") }
     Head("Sketches (${sketches.size})")
     if (sketches.isEmpty()) Dim("No sketches yet.")
     for (s in sketches) {
@@ -184,10 +201,7 @@ private fun FormPanel(f: FormState) {
                 Chips(fd.options.map { it to it } + listOf("Picked" to if (f.picks[fd.key].isNullOrEmpty()) "Pick in view" else "Picked ✓"), { it == v }) {
                     if (it == "Picked") { f.active = fd.key; f.values[fd.key] = "Picked" } else { f.values[fd.key] = it; f.picks.remove(fd.key); if (f.active == fd.key) f.active = null }
                     Cad.push() } }
-            Kind.BODY, Kind.BODIES -> { Dim(fd.label + if (fd.optional) " (optional)" else "")
-                val names = arr(Cad.doc.optJSONArray("bodies")).map { it.optString("name") }
-                if (names.isEmpty()) Dim("No bodies.")
-                Chips(names.map { it to it }, { if (fd.kind == Kind.BODY) v == it else it in f.list(fd.key) }) { f.toggle(fd.key, it, single = fd.kind == Kind.BODY) } }
+            Kind.BODY, Kind.BODIES -> BodyField(f, fd)
             Kind.SKETCH, Kind.SKETCHES -> { Dim(fd.label)
                 val sk = arr(Cad.doc.optJSONArray("sketches"))
                 if (sk.isEmpty()) Dim("No sketches yet: create one first.")
@@ -206,6 +220,34 @@ private fun FormPanel(f: FormState) {
         Spacer(Modifier.width(8.dp))
         OutlinedButton(onClick = { Cad.form = null; Cad.push() }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancel") }
     }
+}
+
+@Composable
+private fun BodyField(f: FormState, fd: Field) {
+    val names = remember(Cad.doc) { arr(Cad.doc.optJSONArray("bodies")).map { it.optString("name") } }
+    val selected = f.list(fd.key).toSet()
+    val many = names.size > 12
+    var browse by remember(f, fd.key) { mutableStateOf(false) }
+    var query by remember(f, fd.key) { mutableStateOf("") }
+    var shown by remember(f, fd.key, query) { mutableStateOf(12) }
+    Dim(fd.label + if (fd.optional) " (optional)" else "")
+    if (names.isEmpty()) { Dim("No bodies."); return }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { f.active = fd.key }) {
+            Text(if (f.active == fd.key) "Tap in view · ${selected.size}" else "Pick in view")
+        }
+        if (many) TextButton(onClick = { browse = !browse }) { Text(if (browse) "Hide" else "Find") }
+        if (selected.isNotEmpty()) TextButton(onClick = { f.values.remove(fd.key); Cad.push() }) { Text("Clear") }
+    }
+    if (many && browse) OutlinedTextField(query, { query = it }, singleLine = true,
+        label = { Text("Find body") }, modifier = Modifier.fillMaxWidth())
+    val matches = if (!many) names else if (!browse) selected.toList()
+        else names.filter { it.contains(query.trim(), ignoreCase = true) }
+    Chips(matches.take(shown).map { it to it }, { it in selected }) {
+        f.toggle(fd.key, it, single = fd.kind == Kind.BODY)
+        Cad.push()
+    }
+    if (matches.size > shown) TextButton(onClick = { shown += 12 }) { Text("Show more · ${matches.size - shown} left") }
 }
 
 @Composable
@@ -247,8 +289,8 @@ private fun SelectionPanel() {
     val sel = Cad.selection.toList()
     Text(if (Cad.measure) "Measure" else "Selection", fontWeight = FontWeight.Bold, fontSize = 17.sp)
     if (sel.isEmpty()) { Dim("Tap faces, edges or corners of the model."); return }
-    for (p in sel) Dim("${p.label}  (${fmt(p.point[0])}, ${fmt(p.point[1])}, ${fmt(p.point[2])})")
-    if (sel.size == 2) {
+    for (p in sel) Dim(if (p.kind == "body") p.label else "${p.label}  (${fmt(p.point[0])}, ${fmt(p.point[1])}, ${fmt(p.point[2])})")
+    if (sel.size == 2 && sel.none { it.kind == "body" }) {
         val a = sel[0].point; val b = sel[1].point; val d = doubleArrayOf(b[0] - a[0], b[1] - a[1], b[2] - a[2])
         Head("Distance between picks"); Text("${fmt(sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]))} mm", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
         Dim("ΔX ${fmt(d[0])}   ΔY ${fmt(d[1])}   ΔZ ${fmt(d[2])}")

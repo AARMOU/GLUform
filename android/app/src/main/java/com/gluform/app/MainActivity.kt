@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity(), FileOps {
     // Read by Cad's engine executor when deciding whether a queued recovery open is still valid.
     @Volatile private var autosaveRecovery: AutosaveRecoverySequence? = null
     private val manualOpenGate = ManualOpenAutosaveGate()
+    private var importGeneration = 0L
 
     /** Try only app-managed snapshots, one native open at a time; never delete failed candidates. */
     private fun restoreAutosave() {
@@ -176,26 +177,44 @@ class MainActivity : ComponentActivity(), FileOps {
         }
         val f = IncomingDocumentFile.allocate(File(cacheDir, "in"), if (fusion) "Fusion.f3d" else n)
         val stage = if (fusion) f else null
+        val generation = ++importGeneration
+        Cad.importStage = if (fusion) "Reading Fusion archive…" else null
+        fun progress(text: String?) {
+            if (fusion) runOnUiThread { if (generation == importGeneration) Cad.importStage = text }
+        }
         Cad.onEngine({
             contentResolver.openInputStream(u)?.use { i ->
                 f.outputStream().use { o ->
-                    if (fusion) FusionInput.copy(i, o) else i.copyTo(o)
+                    if (fusion) FusionInput.copy(i, o) { bytes ->
+                        if (!insert && !manualOpenGate.isPending(openRequest!!)) {
+                            throw java.io.IOException("A newer design was selected.")
+                        }
+                        progress("Reading Fusion archive · ${bytes / FusionInput.MIB} MiB")
+                    } else i.copyTo(o)
                 }
             } ?: return@onEngine "Could not read the selected document"
+            if (fusion && f.length() > 32 * FusionInput.MIB) {
+                val memory = android.app.ActivityManager.MemoryInfo()
+                getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
+                if (memory.lowMemory) return@onEngine "Android reports low memory. Close other apps and try again."
+            }
             null
-        }) { err ->
+        }, refresh = !fusion) { err ->
             // Ignore both success and failure from superseded file preparations. An old
             // read failure must not replace the current document's status or enqueue an open.
-            if (!insert && !manualOpenGate.isPending(openRequest!!)) { stage?.delete(); return@onEngine }
+            if (!insert && !manualOpenGate.isPending(openRequest!!)) { progress(null); stage?.delete(); return@onEngine }
             if (err != null) {
+                progress(null)
                 stage?.delete()
                 Cad.message = if (fusion && !insert) FusionInput.failedOpen(err) else err
                 return@onEngine
             }
             val cmd = FusionInput.command(ext, insert)
+            progress("Converting Fusion solids…")
             Cad.form = null; Cad.selection.clear()
             Cad.execStaged(cmd, JSONObject().put("path", f.absolutePath),
                 shouldExecute = { insert || manualOpenGate.isPending(openRequest!!) }, stagedFusion = stage) { r ->
+                progress(null)
                 if (r != null) {
                     if (!insert) {
                         if (!manualOpenGate.succeeded(openRequest!!)) return@execStaged
@@ -210,8 +229,11 @@ class MainActivity : ComponentActivity(), FileOps {
                         prefs.edit().putString("saveUri", saveUri?.toString()).apply()
                     }
                     if (fusion) {
+                        Cad.measure = false
+                        Cad.pickMode = PickMode.FACE
+                        com.gluform.app.ui.Ui.leftOpen = false
                         val notices = r.optInt("fusion_notices")
-                        Cad.message = "Fusion geometry imported without the timeline. Save a .sc copy." +
+                        Cad.message = "Tap a face to press or pull. Choose Body to move a part. Save a .sc copy without the Fusion timeline." +
                             if (notices > 0) " $notices import notices. Check dimensions and bodies." else ""
                     }
                 } else if (fusion && !insert && manualOpenGate.isPending(openRequest!!)) {
