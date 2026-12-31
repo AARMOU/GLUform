@@ -26,6 +26,15 @@
                 <data android:scheme="content" android:mimeType="*/*" android:pathPattern=".*\\.stl" />
                 <data android:scheme="content" android:mimeType="*/*" android:pathPattern=".*\\.sc" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:host="*" android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.f3d" />
+                <data android:pathPattern=".*\\.F3D" />
+                <data android:pathPattern=".*\\.F3d" />
+                <data android:pathPattern=".*\\.f3D" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

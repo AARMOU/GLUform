@@ -128,8 +128,8 @@ private fun TopBar(files: FileOps, compact: Boolean) {
             TextButton(onClick = { Ui.leftOpen = !Ui.leftOpen }) { Text("☰", fontSize = 18.sp) }
             Menu("File") { close ->
                 Item("New design") { close(); Cad.newDesign(); files.let { } }
-                Item("Open…  (.sc, STEP, STL, 3MF, OBJ, IGES, DXF)") { close(); files.open() }
-                Item("Insert into design…  (STEP, STL, 3MF, OBJ)") { close(); files.insert() }
+                Item("Open…  (.sc, F3D, STEP, STL, 3MF, OBJ, IGES, DXF)") { close(); files.open() }
+                Item("Insert into design…  (F3D, STEP, STL, 3MF, OBJ)") { close(); files.insert() }
                 HorizontalDivider()
                 Item("Save") { close(); files.save() }
                 Item("Save as…") { close(); files.saveAs() }

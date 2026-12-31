@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 pub mod jni_glue;
+mod fusion;
 
 type Mesh = solidcraft_engine::geom::Mesh;
 
@@ -33,11 +34,22 @@ pub fn with<R>(f: impl FnOnce(&mut Bridge) -> R) -> R {
 
 /// Run a command; a panic inside the engine is reported as an error, not a crash of the app.
 pub fn execute(cmd: &str, params: &str) -> String {
-    let params: Value = match serde_json::from_str(if params.trim().is_empty() { "{}" } else { params }) {
+    let mut params: Value = match serde_json::from_str(if params.trim().is_empty() { "{}" } else { params }) {
         Ok(v) => v,
         Err(e) => return json!({"ok": false, "error": format!("bad parameters: {e}")}).to_string(),
     };
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with(|b| b.session.execute(cmd, &params).map_err(|e| e.to_string()))));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value, String> {
+        let part = fusion::prepare(cmd, &mut params)?;
+        let mut reply = with(|b| b.session.execute(cmd, &params).map_err(|e| e.to_string()))?;
+        if let Some(part) = part {
+            let extra = reply.get("warnings").and_then(Value::as_array).map_or(0, Vec::len);
+            if let Some(fields) = reply.as_object_mut() {
+                fields.insert("fusion_import".into(), json!(true));
+                fields.insert("fusion_notices".into(), json!(part.notices + extra));
+            }
+        }
+        Ok(reply)
+    }));
     match r {
         Ok(Ok(v)) => json!({"ok": true, "result": v}).to_string(),
         Ok(Err(e)) => json!({"ok": false, "error": e}).to_string(),

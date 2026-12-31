@@ -55,6 +55,7 @@ object Cad : ViewportHost {
     var lastError: String? = null
     private var revision = 0L; private var savedRevision = 0L
     fun markSaved() { savedRevision = revision; dirty = false }
+    fun markImported() { savedRevision = Long.MIN_VALUE; dirty = true }
     var canUndo by mutableStateOf(false); var canRedo by mutableStateOf(false); var dirty by mutableStateOf(false)
     var commands by mutableStateOf<List<JSONObject>>(emptyList())
 
@@ -156,16 +157,24 @@ object Cad : ViewportHost {
 
     /** Run a command, then refresh everything the UI shows. `then` gets the result, or null when it failed. */
     fun exec(cmd: String, params: JSONObject = JSONObject(), quiet: Boolean = false, shouldExecute: () -> Boolean = { true }, then: (JSONObject?) -> Unit = {}) {
+        execStaged(cmd, params, quiet, shouldExecute, null, then)
+    }
+
+    /** Only GLUform-owned temporary Fusion copies may be passed as stagedFusion. */
+    internal fun execStaged(cmd: String, params: JSONObject, quiet: Boolean = false,
+        shouldExecute: () -> Boolean, stagedFusion: java.io.File?, then: (JSONObject?) -> Unit) {
         val begun = System.nanoTime()
         Diagnostics.event("engine.command.begin", "name=" + cmd + " quiet=" + quiet + " params=" + Diagnostics.safeParams(params))
         busy++
         engine.execute {
             // A cancelled document open must not reach JNI or publish an obsolete snapshot.
             if (!shouldExecute()) {
+                stagedFusion?.delete()
                 main.post { busy-- }
                 return@execute
             }
             val r = runCatching { JSONObject(Native.execute(cmd, params.toString())) }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "failed") }
+            stagedFusion?.delete() // The native Import feature now owns the model.
             Diagnostics.event("engine.command.nativeResult", "name=" + cmd + " success=" + r.optBoolean("ok") + " error=" + (if (r.optBoolean("ok")) "" else r.optString("error")) + " durationMs=" + ((System.nanoTime() - begun) / 1000000.0))
             val snap = snapshot()
             main.post {

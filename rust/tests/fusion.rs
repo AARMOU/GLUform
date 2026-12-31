@@ -1,0 +1,109 @@
+//! Exercises the public JNI command path, including the live session after an error.
+use cadbridge::{execute, reset, with};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::fs;
+
+fn run(cmd: &str, args: Value) -> Value {
+    serde_json::from_str(&execute(cmd, &args.to_string())).unwrap()
+}
+fn ok(cmd: &str, args: Value) -> Value {
+    let v = run(cmd, args);
+    assert_eq!(v["ok"], true, "{cmd}: {v}");
+    v["result"].clone()
+}
+fn fixture(dir: &Path, stem: &str) -> PathBuf { dir.join(format!("{stem}.f3d")) }
+fn bounds() -> Vec<(String, [f64;3], [f64;3])> {
+    with(|b| {
+        b.session.world_state().unwrap().bodies.iter().map(|body| {
+            let mut lo = [f64::INFINITY;3];
+            let mut hi = [f64::NEG_INFINITY;3];
+            let mesh = body.mesh();
+            assert!(!mesh.triangles.is_empty());
+            for p in &mesh.positions {
+                for (i,v) in [p.x,p.y,p.z].into_iter().enumerate() {
+                    assert!(v.is_finite());
+                    lo[i] = lo[i].min(v); hi[i] = hi[i].max(v);
+                }
+            }
+            (body.name.clone(), lo, hi)
+        }).collect()
+    })
+}
+fn sizes() -> Vec<[f64;3]> {
+    bounds().into_iter().map(|(_,lo,hi)| std::array::from_fn(|i| hi[i]-lo[i])).collect()
+}
+fn no_leaks(dir: &Path) {
+    assert!(fs::read_dir(dir).unwrap().all(|e| e.unwrap().path().extension().and_then(|s|s.to_str())!=Some("step")));
+}
+#[test]
+fn archive_to_editable_solid_and_saved_design() {
+    // The CI workflow materializes four fixed, checksum-verified public test archives.
+    let fixtures = PathBuf::from(std::env::var_os("GLUFORM_F3D_FIXTURES").expect("point GLUFORM_F3D_FIXTURES at the test fixtures"));
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let part = dir.join("test part.F3D");
+    let bytes = fs::read(fixture(&fixtures,"generated_unit_cube")).unwrap();
+    fs::write(&part,&bytes).unwrap();
+    reset();
+    let imported=ok("doc.open",json!({"path":part}));
+    println!("Fusion cube open: {imported}");
+    assert_eq!(imported["fusion_import"],true);
+    let initial=sizes();
+    assert_eq!(initial.len(),1);
+    assert!(initial[0].iter().all(|v|(v-10.0).abs()<0.001), "expected 10 mm cube, got {initial:?}");
+    no_leaks(dir);
+    for (name,bad) in [
+        ("truncated.f3d",bytes[..33].to_vec()),
+        ("metadata.f3d",fs::read(fixture(&fixtures,"container_metadata_only")).unwrap()),
+        ("garbage.f3d",b"bad".to_vec()),
+        ("unavailable.f3z",bytes.clone())
+    ] {
+        let path=dir.join(name);
+        fs::write(&path,bad).unwrap();
+        for cmd in ["doc.open","file.insert_step"] {
+            assert_eq!(run(cmd,json!({"path":path}))["ok"],false,"{cmd} accepted {name}");
+            assert_eq!(sizes(),initial,"failed {cmd} touched previous document");
+        }
+        no_leaks(dir);
+    }
+    assert_eq!(run("file.save_as",json!({"path":part,"overwrite":true}))["ok"],false);
+    assert_eq!(fs::read(&part).unwrap(),bytes);
+    let (body,lo,hi)=bounds().remove(0);
+    let face=[(lo[0]+hi[0])/2.0,(lo[1]+hi[1])/2.0,hi[2]];
+    // Press/pull on a real face distinguishes editable solids from a preview mesh.
+    ok("solid.press_pull",json!({"body":body,"face":face,"distance":2.0}));
+    let edited=sizes();
+    assert_eq!(edited.len(),1);
+    assert!((edited[0][2]-12.).abs()<0.001,"expected 12 mm after direct edit: {edited:?}");
+    let save=dir.join("edited.sc");
+    ok("file.save_as",json!({"path":save,"overwrite":true}));
+    assert_eq!(fs::read(&part).unwrap(),bytes);
+    fs::rename(&part,dir.join("hidden.source")).unwrap();
+    reset();
+    ok("doc.open",json!({"path":save}));
+    assert_eq!(sizes(),edited);
+    println!("PASS: 10 mm cube -> 12 mm edited solid -> reopen independent .sc");
+    fs::write(&part,&bytes).unwrap();
+    ok("file.insert_step",json!({"path":part}));
+    assert_eq!(sizes().len(),2);
+    no_leaks(dir);
+    assert_eq!(fs::read(&part).unwrap(),bytes);
+    println!("PASS: insert, invalid archives, source protection, temporary cleanup");
+}
+#[test]
+fn read_real_fusion_solids() {
+    let fixtures = PathBuf::from(std::env::var_os("GLUFORM_F3D_FIXTURES").unwrap());
+    let work=tempfile::tempdir().unwrap();
+    for stem in ["joint_revolute_angle_offset_limits","extrude_two_sided_signs"] {
+        let path=fixture(work.path(),stem);
+        fs::copy(fixture(&fixtures,stem),&path).unwrap();
+        reset();
+        let result=run("doc.open",json!({"path":path}));
+        println!("{stem} -> {result}, bounds (mm): {:?}",sizes());
+        assert_eq!(result["ok"],true);
+        assert!(!sizes().is_empty());
+        if stem=="joint_revolute_angle_offset_limits" { assert_eq!(sizes().len(),2); }
+        no_leaks(work.path());
+    }
+}

@@ -1,0 +1,31 @@
+package com.gluform.app
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import org.junit.Assert.*
+import org.junit.Test
+
+class FusionInputTest {
+    @Test fun fusionRoutesToSolidImportAndProtectsSource() {
+        for (ext in listOf("F3D", "F3d", "f3D", "f3d")) {
+            assertTrue(FusionInput.isArchive("part.3.$ext"))
+            assertEquals("doc.open", FusionInput.command(ext, false))
+            assertEquals("file.insert_step", FusionInput.command(ext, true))
+        }
+        assertTrue(FusionInput.isArchive("design.f3z"))
+        assertFalse(FusionInput.isArchive("part.f3d.sc"))
+        assertEquals("file.insert_step", FusionInput.command("3dm", true))
+        assertEquals("file.insert_mesh", FusionInput.command("stl", true))
+    }
+
+    @Test fun archiveCopyChecksStreamLengthWithoutTrustingTheProvider() {
+        val bytes = ByteArray(65537) { it.toByte() }
+        val out = ByteArrayOutputStream()
+        FusionInput.copy(bytes.inputStream(), out, bytes.size.toLong())
+        assertArrayEquals(bytes, out.toByteArray())
+        out.reset()
+        assertThrows(IOException::class.java) { FusionInput.copy(bytes.inputStream(), out, 65536L) }
+        assertTrue(out.size() <= 65536)
+        assertThrows(IOException::class.java) { FusionInput.copy(ByteArray(0).inputStream(), out) }
+    }
+}

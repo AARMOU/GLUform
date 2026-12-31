@@ -16,6 +16,12 @@ solidcraft-engine = { path = "../../engine-src/crates/engine" }
 solidcraft-viewport = { path = "../../engine-src/crates/viewport" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 jni = "0.21"
+# Match SolidCraft v0.40.0's exact IR. Only add Fusion to its existing codec set.
+cadmpeg-core = "=0.6.7"
+cadmpeg-ir = "=0.6.7"
+cadmpeg-codec-f3d = "=0.6.7"
+cadmpeg-registry = { version = "=0.6.7", default-features = false, features = ["step"] }
+tempfile = "3"
 
 [profile.release]
 opt-level = 3
@@ -32,3 +38,11 @@ incremental = false
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+[profile.fusion-ci]
+inherits = "dev"
+opt-level = 0
+debug = false
+incremental = false
+[profile.fusion-ci.package."*"]
+opt-level = 0

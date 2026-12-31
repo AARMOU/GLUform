@@ -159,6 +159,13 @@ class MainActivity : ComponentActivity(), FileOps {
     }
 
     private fun openUri(u: Uri, insert: Boolean) {
+        val n = name(u)
+        val ext = n.substringAfterLast('.', "").lowercase()
+        if (ext == "f3z") {
+            Cad.message = "Linked Fusion assemblies are unsupported. Choose a single .f3d design."
+            return
+        }
+        val fusion = ext == "f3d"
         // A user-selected document takes precedence over pending background recovery callbacks.
         val openRequest = if (!insert) manualOpenGate.begin() else null
         if (!insert) {
@@ -167,32 +174,41 @@ class MainActivity : ComponentActivity(), FileOps {
             autosaveRecovery?.cancel()
             autosaveRecovery = null
         }
-        val n = name(u); val f = IncomingDocumentFile.allocate(File(cacheDir, "in"), n)
-        val ext = n.substringAfterLast('.', "").lowercase()
+        val f = IncomingDocumentFile.allocate(File(cacheDir, "in"), if (fusion) "Fusion.f3d" else n)
+        val stage = if (fusion) f else null
         Cad.onEngine({
-            contentResolver.openInputStream(u)?.use { i -> f.outputStream().use { o -> i.copyTo(o) } } ?: return@onEngine "Could not read $n"
+            contentResolver.openInputStream(u)?.use { i ->
+                f.outputStream().use { o ->
+                    if (fusion) FusionInput.copy(i, o) else i.copyTo(o)
+                }
+            } ?: return@onEngine "Could not read the selected document"
             null
         }) { err ->
             // Ignore both success and failure from superseded file preparations. An old
             // read failure must not replace the current document's status or enqueue an open.
-            if (!insert && !manualOpenGate.isPending(openRequest!!)) return@onEngine
-            if (err != null) { Cad.message = err; return@onEngine }
-            val cmd = if (!insert) "doc.open" else if (ext in setOf("step", "stp", "igs", "iges", "fcstd", "3dm")) "file.insert_step" else "file.insert_mesh"
+            if (!insert && !manualOpenGate.isPending(openRequest!!)) { stage?.delete(); return@onEngine }
+            if (err != null) { stage?.delete(); Cad.message = err; return@onEngine }
+            val cmd = FusionInput.command(ext, insert)
             Cad.form = null; Cad.selection.clear()
-            Cad.exec(cmd, JSONObject().put("path", f.absolutePath),
-                shouldExecute = { insert || manualOpenGate.isPending(openRequest!!) }) { r ->
+            Cad.execStaged(cmd, JSONObject().put("path", f.absolutePath),
+                shouldExecute = { insert || manualOpenGate.isPending(openRequest!!) }, stagedFusion = stage) { r ->
                 if (r != null) {
                     if (!insert) {
-                        if (!manualOpenGate.succeeded(openRequest!!)) return@exec
+                        if (!manualOpenGate.succeeded(openRequest!!)) return@execStaged
                     }
                     Cad.fit()
                     // Fitting can admit a newer manual open. Do not let an older
                     // successful callback mark that newer document saved or restore its URI.
-                    if (!insert && manualOpenGate.currentGeneration() != openRequest!!) return@exec
+                    if (!insert && manualOpenGate.currentGeneration() != openRequest!!) return@execStaged
                     if (!insert) {
-                        Cad.markSaved()
+                        if (fusion) Cad.markImported() else Cad.markSaved()
                         saveUri = if (ext == "sc" || ext == "solidcraft") u.also { runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } } else null
                         prefs.edit().putString("saveUri", saveUri?.toString()).apply()
+                    }
+                    if (fusion) {
+                        val notices = r.optInt("fusion_notices")
+                        Cad.message = "Fusion geometry imported without the timeline. Save a .sc copy." +
+                            if (notices > 0) " $notices import notices. Check dimensions and bodies." else ""
                     }
                 }
             }
@@ -228,7 +244,11 @@ class MainActivity : ComponentActivity(), FileOps {
     }
 
     override fun saveAs() {
-        pending = { u ->
+        pending = target@{ u ->
+            if (FusionInput.isArchive(name(u))) {
+                Cad.message = "Fusion files are import-only. Choose a new .sc file."
+                return@target
+            }
             runCatching { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
             saveUri = u; prefs.edit().putString("saveUri", u.toString()).apply()
             writeOut("file.save_as", JSONObject().put("overwrite", true), File(filesDir, "work/${name(u).removeSuffix(".sc")}.sc"), u, "Saved", true)
