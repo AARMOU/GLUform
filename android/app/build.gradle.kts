@@ -18,8 +18,8 @@ android {
     buildTypes {
         debug {
             // Install beside normal GLUform so device tests cannot remove existing designs.
-            applicationIdSuffix = ".diagnostics"
-            versionNameSuffix = "-diagnostics"
+            applicationIdSuffix = ".diagnostics.f3d"
+            versionNameSuffix = "-diagnostics-f3d"
         }
         release {
             isMinifyEnabled = false

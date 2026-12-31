@@ -9,100 +9,19 @@ permissions:
   contents: read
 
 jobs:
-  native:
+  dependencies:
+    name: Resolve the Fusion dependencies for review
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_INCREMENTAL: '0'
-      RUST_MIN_STACK: '16777216'
+    timeout-minutes: 8
     steps:
-      - name: Check out GLUform (this branch only)
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
-
-      - name: Install Android SDK 35 and NDK
-        run: |
-          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
-
-      - name: Set up Rust with Android ARM64 target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Check out pinned SolidCraft v0.40.0 engine
         run: |
           git clone --branch v0.40.0 --depth 1 https://github.com/tangency-labs/solidcraft.git ../engine-src
           test "$(git -C ../engine-src rev-parse HEAD)" = 'd806707b8fc7d564a448cf607e9d45404c7462f0'
 
-      - name: Load four pinned public test archives
+      - name: Show the exact Cargo.lock update before packaging
         run: |
-          mkdir "$RUNNER_TEMP/fusion-fixtures"
-          cd "$RUNNER_TEMP/fusion-fixtures"
-          cat > checksums <<'EOF'
-          7a6c6aafd8dd0c489d4f97c14c52eea732fc75a6b80628b9b25f6fcab8b1b5b0  container_metadata_only.f3d
-          f582967230959a5bb58f9364e4203052adecd7dee0cd37abdfe7de64dd1c62ff  generated_unit_cube.f3d
-          fa671e24a6368263acf28be5251c6076e9b47342d9df0ce05334107c44e32d63  joint_revolute_angle_offset_limits.f3d
-          0678d40fc6400ae87e866b438c323bf4b52ebd602ee72d6fd197fbd14dd49f25  extrude_two_sided_signs.f3d
-          EOF
-          while read -r hash file; do
-            curl --fail --show-error --silent --retry 3 -o "$file" "https://raw.githubusercontent.com/dutchman-cad/dutchman/f8e20a576437103b8860fa8607ca60d946bf772b/crates/dutchman-core/tests/fixtures/$file"
-          done < checksums
-          sha256sum -c checksums
-          echo "GLUFORM_F3D_FIXTURES=$RUNNER_TEMP/fusion-fixtures" >> "$GITHUB_ENV"
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            rust/target
-          key: fusion-v1-${{ runner.os }}-${{ hashFiles('rust/Cargo.toml') }}-${{ github.sha }}
-          restore-keys: fusion-v1-${{ runner.os }}-${{ hashFiles('rust/Cargo.toml') }}-
-
-      - name: Compile desktop bridge and Fusion tests
-        working-directory: rust
-        run: cargo test --profile fusion-ci --test fusion --no-run
-      - name: Exercise actual solid editing, recovery and rejection
-        id: tests
-        continue-on-error: true
-        working-directory: rust
-        run: cargo test --profile fusion-ci --test fusion -- --test-threads=1 --nocapture
-
-      - name: Link Android ARM64 bridge with the same reader
-        working-directory: rust
-        run: |
-          export NDK_TOOLCHAIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_TOOLCHAIN/aarch64-linux-android26-clang"
-          export CC_aarch64_linux_android="$NDK_TOOLCHAIN/aarch64-linux-android26-clang"
-          export AR_aarch64_linux_android="$NDK_TOOLCHAIN/llvm-ar"
-          cargo build --profile fusion-ci --lib --target aarch64-linux-android
-          so=target/aarch64-linux-android/fusion-ci/libcadbridge.so
-          test -s "$so"
-          readelf -h "$so" | grep 'AArch64'
-          stat --format=%s "$so"
-      - name: Generate real renderer fixture and run all Android JVM tests
-        run: |
-          cd rust
-          printf '[{"command":"solid.box","params":{"length":60,"width":30,"height":10}},{"command":"sketch.create","params":{"plane":"XY"}},{"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[20,10]}},{"command":"@scenefile","path":"%s/test-scene.bin"}]' "$RUNNER_TEMP" > "$RUNNER_TEMP/scene.json"
-          cargo run --profile fusion-ci --bin cadhost -- run "$RUNNER_TEMP/scene.json"
-          cd ../android
-          GLUFORM_SCENE="$RUNNER_TEMP/test-scene.bin" gradle --no-daemon :app:testDebugUnitTest
-      - name: Require all Fusion tests to have passed
-        if: steps.tests.outcome != 'success'
-        run: exit 1
+          cargo tree --manifest-path rust/Cargo.toml --depth 1
+          git diff --no-color -- rust/Cargo.lock

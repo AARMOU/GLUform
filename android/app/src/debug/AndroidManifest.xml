@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Install beside both the regular app and older field-test builds. -->
+    <application android:label="GLUform F3D Test" tools:replace="android:label" />
+</manifest>
