@@ -1,13 +1,13 @@
 # GLUform Assistant for Android
 
-The **GLUform Agent 4** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). This build installs beside Agent 3 and the earlier test apps. Save the design as a new `.sc` file from the old app, open the copy here, and set up the model again. The apps have separate storage and settings.
+The **GLUform Dev** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). It replaces the numbered Agent test apps and updates in place once the [permanent signing key](GLUform-Signing.md) is set up. The older apps have separate storage. Save each design there as a new `.sc` file, open the copy here, and set up the model again.
 
 ## Connect a model
 
 1. Tap **AI** and open **Settings**. The sheet appears below the canvas on a phone or alongside it on a wide display.
 2. Choose the API format supported by your provider. Enter the full HTTPS endpoint and the model ID. Replace the example URL before entering the key if you use another host. The provider may bill you for API calls.
 3. Enter a personal API key if required. **Remember on this device** is optional. Settings are encrypted with a key managed by Android Keystore in app-private storage excluded from backup. With the option off, the connection lasts for this session. **Forget** removes saved credentials. Changing the endpoint clears the key field.
-4. Tap **Use provider**. No connection test runs at startup or when configuring a provider. The first request happens on **Send**. The phone talks to your provider directly. No nearby PC or GLUform server is required.
+4. Optional: tap **Test**. It sends one small paid request with the values on screen and no design data. It checks the key, model, output limit, streaming and tool support, or shows the provider's explanation. Then tap **Use provider**. Nothing is sent at startup or by **Use provider** itself. The phone talks to your provider directly. No nearby PC or GLUform server is required.
 
 | API format | Example full endpoint | Key header |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ Use a model with native tool calling for edits. Use a vision-capable model for p
 
 With **Auto** on, the model can add a stage, revise its most recent stage, start over, or finish after reviewing the checked result. One stage starts with up to eight operations. The agent gets a fresh checkpoint after each stage. GLUform replays the whole draft against the original design on a temporary copy, returning numerical measurements and references to new geometry. A sketch can stay open between stages. It has to be closed before final review.
 
-If a response gets cut off, GLUform discards all its edits. Auto tries a smaller stage of up to two operations once within the remaining budget. A second cutoff without progress pauses the draft. **Continue** requests one operation at a time. When a complete batch fails at a known later step, GLUform can check the earlier steps independently and keep them in the draft for review. Truncated replies never enter the model. Overlapping edit calls are rejected together. The app can answer up to four read-only lookups together. Each Auto send allows up to 12 provider calls. After 12 minutes GLUform stops starting calls and gives a request already in flight time to finish. Network and local CAD checks have separate timeouts.
+If a response gets cut off, GLUform discards all its edits. Auto tries a smaller stage of up to two operations once within the remaining budget. A second cutoff without progress pauses the draft. **Continue** requests one operation at a time. When a complete batch fails at a known later step, GLUform can check the earlier steps independently and keep them in the draft for review. Truncated replies never enter the model. Overlapping edit calls are rejected together. The app can answer up to four read-only lookups together. Each Auto send allows up to 12 provider calls. After 12 minutes GLUform stops starting calls and gives a request already in flight time to finish. Network and local CAD checks have separate timeouts. Replies are streamed, so a long reply can run for up to 10 minutes while data keeps arriving. Two minutes of silence ends the call. A reply that stops early is discarded, and nothing is retried automatically.
 
 ### Recover a paused job
 
@@ -58,6 +58,8 @@ The assistant cannot run scripts, operate the phone, choose files, export or sen
 ## Output, diagnostics and recovery
 
 - Anthropic Messages and Responses default to 16,384 output tokens per reply. In **Settings** choose 4k, 6k, 8k, 16k or 32k to suit your provider. A higher maximum permits longer and potentially more expensive replies. Chat Completions keeps its provider-defined limit.
+- With Anthropic Messages, a staged job marks its fixed instructions, command list, pictures and original request for the provider's prompt cache. The provider bills the first copy slightly above the normal input price and repeats at a discount. The local diagnostics show `cacheWriteTokens` and `cachedTokens`. A stage's changing measurements are never marked.
+- When a request is rejected, the chat or Settings shows a short explanation and the provider's own message with the key removed. Diagnostics record only the HTTP status and a known error type.
 - The AI computes temporary changes, previews and the preparation of approved edits on a dedicated worker. Stop requests cooperative cancellation. A 90-second native job timeout prevents further automatic work on a slow trial. Some calculations may take longer to stop. GLUform waits for the worker to finish before admitting another job.
 - Background autosave writes a copy of the committed design without replacing the current file, changing its revision or committing the AI draft. It still uses the usual recovery and file-open checks. If the app leaves the foreground while an approved edit is being prepared, return to the design and tap Apply again. The separate offline draft never replaces the usual autosave.
 - The local diagnostics export includes AI round and stage counts, configured reply limit, reported token usage, stop category, HTTP status, timings, retries and CAD outcomes. Missing usage is recorded as -1. These AI events omit prompt text, credentials, images, provider hosts, model names, parameters, raw errors and response content. Review the full diagnostics export before sharing it.

@@ -162,7 +162,14 @@ internal class CadTurn(
             if (readOnly && (reply.edits != null || reply.lookup != null))
                 throw RequestFailure("Read only is on. No changes applied.")
             if (reply.lookup != null) {
-                if (!more) return pause("Lookup limit reached. No changes applied.",round)
+                if (!more) {
+                    // The lookup tool stays advertised so the cached prompt remains valid.
+                    failures++
+                    lastReason = "Lookup limit reached. No changes applied."
+                    context.put("retry",JSONObject().put("message","No lookups are available. Send the next CAD step or ask a question."))
+                    if (round==rounds || failures >= 4) return pause(lastReason,round)
+                    continue
+                }
                 progress("Checking CAD tools and geometry…")
                 try {
                     lookup(reply,draft,context)

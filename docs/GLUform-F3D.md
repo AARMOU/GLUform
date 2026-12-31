@@ -1,6 +1,6 @@
 # Fusion archive import for GLUform
 
-This branch adds offline solid import to the existing unified Android debug build. The package is `com.gluform.app.diagnostics.agent3` and the launcher label is **GLUform Agent 3**. It can coexist with previous field builds.
+This branch adds offline solid import to the existing unified Android debug build. The app is **GLUform Dev**, described in [GLUform-Signing.md](GLUform-Signing.md). It can coexist with previous field builds.
 
 ## Using it
 

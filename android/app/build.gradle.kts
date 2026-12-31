@@ -4,22 +4,41 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// One permanent key means Android can update the app in place and keep designs and settings.
+// CI supplies it from GitHub secrets. Without it, a build gets a separate "temporary"
+// identity, so a throwaway key can never occupy the permanent app's slot on a phone.
+val keyFile = System.getenv("GLUFORM_KEYSTORE")?.takeIf { it.isNotBlank() }?.let { file(it) }
+val permanent = keyFile != null
+if (permanent) require(keyFile!!.isFile) { "GLUFORM_KEYSTORE does not point to a file." }
+// Minutes since 1970 always rise, on every branch and workflow.
+val buildCode = System.getenv("GLUFORM_VERSION_CODE")?.takeIf { it.isNotBlank() }?.toInt() ?: 1
+val buildLabel = System.getenv("GLUFORM_BUILD")?.takeIf { it.isNotBlank() } ?: "local"
+
 android {
+    if (permanent) signingConfigs.create("permanent") {
+        storeFile = keyFile
+        storeType = "pkcs12"
+        storePassword = System.getenv("GLUFORM_KEYSTORE_PASSWORD")
+        keyAlias = System.getenv("GLUFORM_KEY_ALIAS")
+        keyPassword = System.getenv("GLUFORM_KEYSTORE_PASSWORD")
+    }
     namespace = "com.gluform.app"
     compileSdk = 35
     defaultConfig {
         applicationId = "com.gluform.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = buildCode
         versionName = "0.1.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     buildTypes {
         debug {
             // Install beside normal GLUform so device tests cannot remove existing designs.
-            applicationIdSuffix = ".diagnostics.agent4"
-            versionNameSuffix = "-diagnostics-agent4"
+            applicationIdSuffix = if (permanent) ".dev" else ".dev.temporary"
+            versionNameSuffix = "-dev.$buildLabel"
+            manifestPlaceholders["appLabel"] = if (permanent) "GLUform Dev" else "GLUform Temporary"
+            if (permanent) signingConfig = signingConfigs.getByName("permanent")
         }
         release {
             isMinifyEnabled = false

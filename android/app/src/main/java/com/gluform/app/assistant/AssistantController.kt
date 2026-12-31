@@ -80,6 +80,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     var settingsBusy by mutableStateOf(false)
         private set
     var settingsError by mutableStateOf("")
+    var settingsNote by mutableStateOf("")
     var draft by mutableStateOf("")
     var shareSummary by mutableStateOf(false)
     var shareSelection by mutableStateOf(true)
@@ -146,6 +147,24 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                 status = if (config == null) "Connection removed." else "Ready. Sending a message contacts this provider."
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { settingsError = "Could not update secure storage. Your connection was not changed." }
+            finally { settingsBusy = false }
+        }
+    }
+
+    /** Tries the values typed in Settings without saving them. One small paid request. */
+    fun testConnection(config: Provider) {
+        if (working || settingsBusy) return
+        settingsBusy = true
+        settingsError = ""
+        settingsNote = "Testing…"
+        scope.launch {
+            try {
+                val call = ModelCall(Diagnostics::event,idleMs = 45_000,totalMs = 90_000)
+                withContext(Dispatchers.IO) { call.test(config) }
+                settingsNote = "Connected. The key, model, output limit and tool support work. Tap Use provider."
+            } catch (e: CancellationException) { throw e }
+            catch (e: RequestFailure) { settingsNote = ""; settingsError = e.display }
+            catch (_: Exception) { settingsNote = ""; settingsError = "The test could not run." }
             finally { settingsBusy = false }
         }
     }
@@ -350,7 +369,10 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         val id = ++serial
         val traceId = System.nanoTime()
         val report: (String,String) -> Unit = { event, data -> Diagnostics.event(event,"turn=$traceId $data") }
-        val call = ModelCall(report)
+        var step = ""
+        val call = ModelCall(report,progress = { note ->
+            scope.launch { if (id == serial && working && step.isNotEmpty()) status = "$step $note" }
+        })
         report("ai.turn.begin","budget=$budget resume=${saved!=null} readOnly=$read")
         request = call
         working = true
@@ -399,16 +421,21 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                 // Check the 12 minute budget between paid calls. Give a reply
                 // already in flight time to arrive and finish its local check.
                 val deadline = System.nanoTime() + 720_000_000_000L
-                val outcome = withTimeout(if (multi && !read) 1_170_000L else 420_000L) {
+                // One last call may still be streaming when the budget ends.
+                val grace = ModelCall.CALL_MS + 180_000L
+                val outcome = withTimeout(if (multi && !read) 720_000L + grace else grace) {
                     turn.run(context,session.model,budget,{ System.nanoTime() - deadline < 0 }) { round, more, input ->
                         val checked = if (session.model.count > 0) " · ${session.model.progress}" else ""
-                        status = "Request $round of $budget$checked · ${service.uri.host}…"
+                        step = "Request $round of $budget$checked · ${service.uri.host}"
+                        status = "$step…"
                         val body = withContext(Dispatchers.Default) {
                             ModelApi.request(service,session.past,question,input,pictures,read,book,more)
                         }
                         if (id != serial || !current(info) || !canUseDesign) throw RequestFailure("The model or picks changed. Send again.")
                         session.attempts = round
-                        withContext(Dispatchers.IO) { call.send(service,body,read,round) }
+                        try {
+                            withContext(Dispatchers.IO) { call.send(service,body,read,round) }
+                        } finally { step = "" }
                     }
                 }
                 if (id != serial || !isActive || !current(info)) return@launch

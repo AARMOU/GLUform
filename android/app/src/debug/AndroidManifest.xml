@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- Install beside both the regular app and older field-test builds. -->
-    <application android:label="GLUform Agent 4" tools:replace="android:label" />
+    <!-- One app that updates in place. See docs/GLUform-Signing.md. -->
+    <application android:label="${appLabel}" tools:replace="android:label" />
 </manifest>

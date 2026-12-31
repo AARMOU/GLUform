@@ -5,6 +5,11 @@ build/
 .kotlin/
 local.properties
 *.apk
+*.p12
+*.pfx
+*.jks
+*.keystore
+GLUform-signing-key/
 android/app/src/main/jniLibs/
 .idea/
 *.iml

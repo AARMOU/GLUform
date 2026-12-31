@@ -45,6 +45,26 @@ class AgentTest {
         assertNull(assertThrows(RequestFailure::class.java) { messages(edit,reason="refusal") }.repair)
     }
 
+    @Test fun aLookupAfterTheLimitIsCorrectedWithoutLosingTheJob() {
+        runBlocking {
+            val agent=CadTurn(ctx,book,false,true,{true},{ _,payload -> checked(payload) },{})
+            val lookup=tool(JSONObject("""{"commands":["solid.box"]}"""),CommandBook.LOOKUP)
+            val result=agent.run(JSONObject()) { i,more,data ->
+                when(i) {
+                    1 -> messages(tool(stage(block)),reason="max_tokens")
+                    2 -> { assertFalse(more); messages(lookup) }
+                    3 -> {
+                        assertTrue(data.getJSONObject("retry").getString("message").contains("No lookups"))
+                        messages(tool(stage(block)))
+                    }
+                    else -> finish()
+                }
+            }
+            assertEquals(4,result.calls)
+            assertNotNull(result.proposal)
+        }
+    }
+
     @Test fun repairReplacesOnlyLastStageAndMasksLocalErrors() {
         runBlocking {
             var checkedCount=0

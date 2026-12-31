@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.URI
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -68,9 +69,14 @@ internal object ModelApi {
         val staged = !readOnly && context.has("stage_limit")
         val limit = if (staged) context.getInt("stage_limit").coerceIn(1,CommandBook.STAGE_LIMIT)
             else CommandBook.SINGLE_LIMIT
+        // Tools and system text must stay byte-identical across the calls of a staged job,
+        // otherwise the provider cannot reuse its cached copy. Anything that changes per
+        // call goes in the last user message. CadDraft enforces the current stage limit.
+        val advertised = if (staged) CommandBook.STAGE_LIMIT else limit
+        val lookups = canLookUp || staged
         val system = SYSTEM + (if (staged) CommandBook.STAGES.trimIndent().let { "\n$it\n" } else "") + when {
             readOnly -> READ_ONLY
-            book.size > 0 -> "\n" + CommandBook.rules(book, canLookUp)
+            book.size > 0 -> "\n" + CommandBook.rules(book, lookups)
             else -> ""
         }
         val messages = JSONArray()
@@ -79,16 +85,21 @@ internal object ModelApi {
             messages.put(role("user", turn.prompt.take(3000)))
             messages.put(role("assistant", turn.answer.take(3000)))
         }
+        val overall = "Overall design request\n$prompt"
+        val checkpoint = if (!staged) "" else buildString {
+            append("Current checkpoint (mm)\n$context")
+            append("\n\nThis reply only: at most $limit new CAD steps. Start at step ${context.optJSONObject("draft")?.optInt("next_step") ?: 1}.")
+            if (limit<=2) append(" Use one short tool call without text. A single curve or sketch command is enough. The sketch can stay open.")
+            if (!canLookUp && book.size > 0) append(" No lookups are available for this reply. Do not call ${CommandBook.LOOKUP}.")
+        }
         val text = when {
-            staged -> buildString {
-                append("Overall design request\n$prompt\n\nCurrent checkpoint (mm)\n$context")
-                append("\n\nThis reply only: at most $limit new CAD steps. Start at step ${context.optJSONObject("draft")?.optInt("next_step") ?: 1}.")
-                if (limit<=2) append(" Use one short tool call without text. A single curve or sketch command is enough. The sketch can stay open.")
-            }
+            staged -> "$overall\n\n$checkpoint"
             context.length()==0 -> prompt
             else -> "Current context (mm)\n$context\n\n$prompt"
         }
-        val content = JSONArray().put(JSONObject().put("type", if (style == Protocol.RESPONSES) "input_text" else "text")
+        val content = JSONArray()
+        val cached = staged && style == Protocol.MESSAGES
+        if (!cached) content.put(JSONObject().put("type", if (style == Protocol.RESPONSES) "input_text" else "text")
             .put("text", text))
         for (jpeg in images) {
             val url = "data:image/jpeg;base64,$jpeg"
@@ -99,12 +110,18 @@ internal object ModelApi {
                     .put("type", "base64").put("media_type", "image/jpeg").put("data", jpeg))
             })
         }
-        messages.put(role("user", if (images.isEmpty()) text else content))
+        if (cached) {
+            // Pictures and the original request repeat on every call. The checkpoint does not.
+            content.put(JSONObject().put("type","text").put("text",overall).put("cache_control",cache()))
+            content.put(JSONObject().put("type","text").put("text",checkpoint))
+        }
+        messages.put(role("user", if (images.isEmpty() && !cached) text else content))
         when (style) {
             Protocol.CHAT -> body.put("messages", messages)
             Protocol.RESPONSES -> body.put("input", messages).put("instructions", system)
                 .put("store", false).put("max_output_tokens", provider.outputLimit)
-            Protocol.MESSAGES -> body.put("system", system).put("messages", messages).put("max_tokens", provider.outputLimit)
+            Protocol.MESSAGES -> body.put("system", if (!cached) system else JSONArray().put(
+                JSONObject().put("type","text").put("text",system).put("cache_control",cache()))).put("messages", messages).put("max_tokens", provider.outputLimit)
         }
         if (!readOnly) {
             val tools = JSONArray()
@@ -116,14 +133,45 @@ internal object ModelApi {
                         .put("description", f.getString("description")).put("input_schema", f.getJSONObject("parameters"))
                 })
             }
-            add(function(staged,limit))
+            add(function(staged,advertised))
             if (style == Protocol.MESSAGES) {
                 body.put("tool_choice",JSONObject().put("type","auto").put("disable_parallel_tool_use",true))
             }
-            if (canLookUp && book.size > 0) add(CommandBook.lookupTool())
+            if (lookups && book.size > 0) add(CommandBook.lookupTool())
             body.put("tools", tools)
         }
+        return streamed(provider,body)
+    }
+
+    private fun cache() = JSONObject().put("type","ephemeral")
+    private fun streamed(provider: Provider, body: JSONObject): JSONObject {
+        body.put("stream",true)
+        // Only adds token counts to diagnostics. Some compatible hosts reject the field.
+        if (provider.format == Protocol.CHAT && provider.uri.host.equals("api.openai.com",true)) body.put("stream_options",JSONObject().put("include_usage",true))
         return body
+    }
+
+    /** The smallest request that still proves the key, model, output limit, streaming and
+     * tool support. It carries no design data. */
+    fun probe(provider: Provider): JSONObject {
+        val body = JSONObject().put("model",provider.model)
+        val ask = JSONArray().put(role("user","Connection test. Reply with OK. Do not call a tool."))
+        val name = "connection_test"
+        val about = "Unused. Never call this."
+        val empty = JSONObject().put("type","object").put("properties",JSONObject())
+        val tool = when (provider.format) {
+            Protocol.CHAT -> JSONObject().put("type","function").put("function",
+                JSONObject().put("name",name).put("description",about).put("parameters",empty))
+            Protocol.RESPONSES -> JSONObject().put("type","function").put("name",name)
+                .put("description",about).put("parameters",empty).put("strict",false)
+            Protocol.MESSAGES -> JSONObject().put("name",name).put("description",about).put("input_schema",empty)
+        }
+        when (provider.format) {
+            Protocol.CHAT -> body.put("messages",ask)
+            Protocol.RESPONSES -> body.put("input",ask).put("store",false).put("max_output_tokens",provider.outputLimit)
+            Protocol.MESSAGES -> body.put("messages",ask).put("max_tokens",provider.outputLimit)
+        }
+        return streamed(provider,body.put("tools",JSONArray().put(tool)))
     }
 
     fun response(format: Protocol, payload: JSONObject, readOnly: Boolean): Reply {
@@ -219,10 +267,23 @@ internal object ModelApi {
     }
 }
 
-/** Sequential calls within one cancellable turn. IO only. No redirects, automatic provider switching, or raw error bodies. */
-internal class ModelCall(private val report: (String,String) -> Unit = {_,_ ->}) {
-    private val active = AtomicReference<HttpsURLConnection?>(null)
+/** Sequential calls within one cancellable turn. IO only. No redirects, automatic provider
+ * switching or automatic network retries. Error text from the provider never reaches [report]. */
+internal class ModelCall(
+    private val report: (String,String) -> Unit = {_,_ ->},
+    private val progress: (String) -> Unit = {},
+    private val idleMs: Int = 120_000,
+    private val totalMs: Long = CALL_MS,
+    private val open: (URI) -> HttpURLConnection = { it.toURL().openConnection() as HttpsURLConnection }
+) {
+    companion object {
+        /** A healthy stream may run this long. Silence is limited separately by idleMs. */
+        const val CALL_MS = 600_000L
+    }
+    private val active = AtomicReference<HttpURLConnection?>(null)
     private val stopped = AtomicBoolean(false)
+    private var http = 0
+    private var failure = ""
 
     fun stop() {
         stopped.set(true)
@@ -232,15 +293,14 @@ internal class ModelCall(private val report: (String,String) -> Unit = {_,_ ->})
     fun send(provider: Provider, request: JSONObject, readOnly: Boolean, round: Int = 1): Reply {
         val cap = request.optInt("max_tokens",request.optInt("max_output_tokens",-1))
         val started = System.nanoTime()
-        var http = 0
         var state = "transport"
         val info = "round=$round protocol=${provider.format.name} maxOutput=$cap"
         report("ai.request.begin",info)
         try {
-            val reply = post(provider,request,readOnly,{ http=it }) {
-                state="parse"
-                report("ai.provider.reply","$info ${AgentReport.provider(provider.format,it)}")
-            }
+            val payload = post(provider,request)
+            state = "parse"
+            report("ai.provider.reply","$info ${AgentReport.provider(provider.format,payload)}")
+            val reply = parse(provider.format,payload,readOnly)
             state = when {
                 reply.edits != null -> "edits"
                 reply.lookup != null -> "lookup"
@@ -252,8 +312,7 @@ internal class ModelCall(private val report: (String,String) -> Unit = {_,_ ->})
                 stopped.get() -> "stopped"
                 e.truncated -> "cutoff"
                 e.repair != null -> "malformed"
-                http !in 200..299 && http > 0 -> "http"
-                e.display.startsWith("Provider timed out") -> "timeout"
+                failure.isNotEmpty() -> failure
                 else -> state
             }
             throw e
@@ -262,74 +321,130 @@ internal class ModelCall(private val report: (String,String) -> Unit = {_,_ ->})
         }
     }
 
-    private fun post(provider: Provider, request: JSONObject, readOnly: Boolean,
-                     statusCode: (Int)->Unit, received: (JSONObject)->Unit): Reply {
+    /** Succeeds only when the provider accepted the request and completed a reply. */
+    fun test(provider: Provider) {
+        try {
+            post(provider,ModelApi.probe(provider))
+        } finally {
+            report("ai.test","protocol=${provider.format.name} http=$http state=${failure.ifEmpty { "ok" }}")
+        }
+    }
+
+    private fun fail(kind: String, message: String): Nothing {
+        failure = kind
+        throw RequestFailure(if (stopped.get()) "Stopped." else message)
+    }
+
+    private fun malformed(): Nothing = throw RequestFailure("Could not read the provider’s tool arguments. No changes applied.",
+        "The tool arguments could not be parsed. Retry with one short, valid JSON object.", true)
+
+    private fun post(provider: Provider, request: JSONObject): JSONObject {
         val bytes = request.toString().toByteArray()
         require(bytes.size <= 6 * 1024 * 1024)
-        val c = provider.uri.toURL().openConnection() as HttpsURLConnection
+        failure = ""
+        http = 0
+        var replying = false
+        val began = System.nanoTime()
+        fun check() {
+            if (stopped.get()) fail("stopped","Stopped.")
+            if (System.nanoTime() - began > totalMs * 1_000_000)
+                fail("timeout","Provider timed out before finishing its reply. No automatic retry. Nothing applied.")
+        }
+        val c = open(provider.uri)
         active.set(c)
         try {
-            if (stopped.get()) throw RequestFailure("Stopped.")
+            check()
             c.instanceFollowRedirects = false
             c.useCaches = false
             c.connectTimeout = 15000
-            c.readTimeout = if (provider.outputLimit > 8192) 210000 else 120000
+            c.readTimeout = idleMs
             c.requestMethod = "POST"
             c.doOutput = true
             c.setFixedLengthStreamingMode(bytes.size)
             c.setRequestProperty("Content-Type", "application/json")
-            c.setRequestProperty("Accept", "application/json")
+            c.setRequestProperty("Accept", "text/event-stream, application/json")
+            // Transparent gzip can hold back small events.
+            c.setRequestProperty("Accept-Encoding", "identity")
             if (provider.format == Protocol.MESSAGES) {
-                c.setRequestProperty("anthropic-version", "2023-06-01")
+                // Compatible hosts may only know the older version.
+                c.setRequestProperty("anthropic-version",
+                    if (provider.uri.host.equals("api.anthropic.com",true)) "2026-10-21" else "2023-06-01")
                 if (provider.secret.isNotEmpty()) c.setRequestProperty("x-api-key", provider.secret)
             } else if (provider.secret.isNotEmpty()) {
                 c.setRequestProperty("Authorization", "Bearer ${provider.secret}")
             }
-            if (stopped.get()) throw RequestFailure("Stopped.")
+            check()
             c.outputStream.use { it.write(bytes) }
-            val status = c.responseCode
-            statusCode(status)
-            if (status !in 200..299) throw RequestFailure(when (status) {
-                401, 403 -> "Provider denied access. Check your key and model."
-                429 -> "Provider limit reached. Check your quota or wait before trying again."
-                in 300..399 -> "Redirect blocked. Enter the final HTTPS endpoint in Settings."
-                400, 422 -> "Request refused. Check the model, output limit, protocol, image and tool support."
-                else -> "Provider returned HTTP $status. Check the full endpoint and model."
-            })
-            val buffer = ByteArrayOutputStream()
-            c.inputStream.use { stream ->
-                val block = ByteArray(8192)
-                while (true) {
-                    if (stopped.get()) throw RequestFailure("Stopped.")
-                    val n = stream.read(block)
-                    if (n == -1) break
-                    if (buffer.size() + n > 1024 * 1024) throw RequestFailure("Response exceeded 1 MiB.")
-                    buffer.write(block, 0, n)
-                }
+            http = c.responseCode
+            if (http !in 200..299) {
+                val body = runCatching { JSONObject(text(c.errorStream,65536,::check)) }.getOrNull()
+                check()
+                report("ai.provider.error","http=$http type=${ProviderErrors.label(body)}")
+                fail("http",ProviderErrors.explain(http,body,provider.secret,c.getHeaderField("retry-after")))
             }
-            return responseChecked(provider.format, buffer.toString("UTF-8"), readOnly, received)
+            c.inputStream.use { source ->
+                // A host that ignores the stream flag still sends one plain JSON reply.
+                if (c.contentType?.startsWith("text/event-stream",true) != true) {
+                    val body = text(source,ReplyStream.LIMIT,::check)
+                    return try { JSONObject(body) } catch (_: org.json.JSONException) { malformed() }
+                }
+                val stream = ReplyStream(provider.format)
+                var shown = 0L
+                ReplyStream.read(source,stream) {
+                    replying = true
+                    check()
+                    val now = System.nanoTime()
+                    if (now - shown > 500_000_000L) {
+                        shown = now
+                        progress(if (stream.written == 0) "thinking" else "writing · ${stream.written} characters")
+                    }
+                }
+                check()
+                if (!stream.end()) fail("dropped","The connection dropped before the reply finished. No automatic retry. Nothing applied.")
+                return try { stream.result() } catch (_: org.json.JSONException) { malformed() }
+            }
         } catch (e: RequestFailure) {
             throw e
+        } catch (e: StreamError) {
+            report("ai.provider.error","http=$http type=${ProviderErrors.label(e.payload)}")
+            // The status was already 200, so only the error's own type is meaningful.
+            fail("stream",ProviderErrors.explain(0,e.payload,provider.secret))
         } catch (_: SocketTimeoutException) {
-            throw RequestFailure("Provider timed out. No automatic retry. Nothing applied.")
+            fail("timeout","Provider timed out. No automatic retry. Nothing applied.")
         } catch (_: SSLException) {
-            throw RequestFailure("Could not verify the HTTPS connection.")
+            fail("tls","Could not verify the HTTPS connection.")
         } catch (_: IOException) {
-            throw RequestFailure("Could not reach the provider. Check your connection and URL.")
+            fail(if (replying) "dropped" else "transport",
+                if (replying) "The connection dropped before the reply finished. No automatic retry. Nothing applied."
+                else "Could not reach the provider. Check your connection and URL.")
+        } catch (_: org.json.JSONException) {
+            fail("parse","The provider sent a stream this app could not read. Check the API format. Nothing applied.")
+        } catch (_: NoSuchElementException) {
+            fail("parse","The provider sent a stream this app could not read. Check the API format. Nothing applied.")
         } finally {
             active.compareAndSet(c, null)
             c.disconnect()
         }
     }
 
-    private fun responseChecked(format: Protocol, content: String, readOnly: Boolean, received: (JSONObject)->Unit): Reply {
-        return try {
-            ModelApi.response(format, JSONObject(content).also(received), readOnly)
-        } catch (e: RequestFailure) {
-            throw e
-        } catch (_: Exception) {
-            throw RequestFailure("Could not read the provider’s tool arguments. No changes applied.",
-                "The tool arguments could not be parsed. Retry with one short, valid JSON object.", true)
+    private fun text(source: java.io.InputStream?, limit: Int, step: () -> Unit): String {
+        val buffer = ByteArrayOutputStream()
+        source?.use { input ->
+            val block = ByteArray(8192)
+            while (true) {
+                step()
+                val n = input.read(block)
+                if (n == -1) break
+                if (buffer.size() + n > limit) throw RequestFailure("Response exceeded the size limit.")
+                buffer.write(block,0,n)
+            }
         }
+        return buffer.toString("UTF-8")
     }
+
+    private fun parse(format: Protocol, payload: JSONObject, readOnly: Boolean): Reply = try {
+        ModelApi.response(format,payload,readOnly)
+    } catch (e: RequestFailure) {
+        throw e
+    } catch (_: Exception) { malformed() }
 }

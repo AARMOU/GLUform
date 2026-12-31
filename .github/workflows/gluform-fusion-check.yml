@@ -1,7 +1,7 @@
 name: GLUform Assistant and Fusion ARM64 checks
 on:
   push:
-    branches: ['glu/fusion-import-20261230']
+    branches: ['glu/fusion-import-20261230', 'claude/assistant-foundation-20261231']
     paths: ['rust/**', 'android/**', '.github/workflows/gluform-fusion-check.yml']
   workflow_dispatch:
 
@@ -116,10 +116,10 @@ jobs:
           import glob, xml.etree.ElementTree as ET
           reports = [ET.parse(f).getroot() for f in glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml")]
           assert reports
-          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest", "AgentRecoveryTest"]:
+          for name in ["AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest", "AgentRecoveryTest", "ProviderStreamTest"]:
               suite = next(r for r in reports if r.attrib['name'].split('.')[-1]==name)
               assert int(suite.attrib["tests"])>int(suite.attrib["skipped"])
-          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest','AgentTest','AgentRecoveryTest'])
+          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest','AgentTest','AgentRecoveryTest','ProviderStreamTest'])
           print("JVM results", {k:sum(int(r.attrib[k]) for r in reports) for k in ["tests","failures","errors","skipped"]})
           PY
           test "${{ steps.tests.outcome }}" = success
@@ -137,32 +137,65 @@ jobs:
           stat --format=%s "$so"
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a/
           cp "$so" ../android/app/src/main/jniLibs/arm64-v8a/
-      - name: Assemble and verify a separate debug install
-        working-directory: android
+      - name: Load the permanent signing key
+        env:
+          KEY: ${{ secrets.GLUFORM_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.GLUFORM_KEYSTORE_PASSWORD }}
         run: |
+          if [ -z "$KEY" ] && [ -z "$PASSWORD" ]; then
+            echo "::warning::No permanent signing key yet. Building the separate GLUform Temporary app."
+            exit 0
+          fi
+          if [ -z "$KEY" ] || [ -z "$PASSWORD" ]; then
+            echo "::error::Only one of the two signing secrets is set. See docs/GLUform-Signing.md."
+            exit 1
+          fi
+          umask 077
+          store="$RUNNER_TEMP/gluform-signing.p12"
+          printf '%s' "$KEY" | tr -d '[:space:]' | base64 -d > "$store"
+          export PASSWORD
+          alias=$(keytool -list -v -keystore "$store" -storetype pkcs12 -storepass:env PASSWORD | sed -n 's/^Alias name: //p')
+          test "$(printf '%s\n' "$alias" | grep -c .)" = 1
+          { echo "GLUFORM_KEYSTORE=$store"; echo "GLUFORM_KEY_ALIAS=$alias"; } >> "$GITHUB_ENV"
+      - name: Assemble and verify the installable app
+        working-directory: android
+        env:
+          GLUFORM_KEYSTORE_PASSWORD: ${{ secrets.GLUFORM_KEYSTORE_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.GLUFORM_CERT_SHA256 }}
+        run: |
+          export GLUFORM_VERSION_CODE=$(( $(date +%s) / 60 ))
+          export GLUFORM_BUILD="$GITHUB_RUN_NUMBER+${GITHUB_SHA:0:7}"
           gradle --no-daemon :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../GLUform-Agent-4-arm64.apk
+          if [ -n "$GLUFORM_KEYSTORE" ]; then id=com.gluform.app.dev; label='GLUform Dev'; name=GLUform-Dev-arm64
+          else id=com.gluform.app.dev.temporary; label='GLUform Temporary'; name=GLUform-Temporary-arm64; fi
           cd ..
-          apk=GLUform-Agent-4-arm64.apk
+          apk="$name.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$apk"
           tools="$ANDROID_HOME/build-tools/35.0.0"
-          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/certs"
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/certs")
+          echo "Signing certificate SHA-256: $cert" >> "$GITHUB_STEP_SUMMARY"
+          # A changed key would silently break updates on the phone, so stop here instead.
+          if [ -n "$EXPECTED_CERT" ] && [ -n "$GLUFORM_KEYSTORE" ]; then test "$cert" = "$EXPECTED_CERT"; fi
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
-          grep -F "package: name='com.gluform.app.diagnostics.agent4'" "$RUNNER_TEMP/badging"
-          grep -F "application-label:'GLUform Agent 4'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='$id' versionCode='$GLUFORM_VERSION_CODE'" "$RUNNER_TEMP/badging"
+          grep -F "application-label:'$label'" "$RUNNER_TEMP/badging"
           unzip -p "$apk" lib/arm64-v8a/libcadbridge.so > "$RUNNER_TEMP/packaged.so"
           readelf -h "$RUNNER_TEMP/packaged.so" | grep 'AArch64'
-          readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep Java_com_gluform
-          readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep Java_com_gluform_app_engine_Native_assistantPreview
-          for symbol in assistantWork cancelAssistant recoveryCopy; do
+          for symbol in assistantPreview assistantWork cancelAssistant recoveryCopy; do
             readelf --dyn-syms --wide "$RUNNER_TEMP/packaged.so" | grep "Java_com_gluform_app_engine_Native_$symbol"
           done
           grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/badging"
           sha256sum "$apk"
-      - name: Upload verified GLUform debug APK
+          echo "APK_NAME=$name" >> "$GITHUB_ENV"
+      - name: Remove the signing key from the runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gluform-signing.p12"
+      - name: Upload verified GLUform APK
         uses: actions/upload-artifact@v4
         with:
-          name: GLUform-Agent-4-arm64
-          path: GLUform-Agent-4-arm64.apk
+          name: ${{ env.APK_NAME }}
+          path: ${{ env.APK_NAME }}.apk
           if-no-files-found: error
           retention-days: 14
       - name: Upload the checked example design

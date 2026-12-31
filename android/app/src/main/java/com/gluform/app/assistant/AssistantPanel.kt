@@ -84,7 +84,7 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                 }
                 if (a.canUndo) TextButton(onClick = a::undo, enabled = a.canUseDesign) { Text("Undo") }
                 TextButton(onClick = { a.clear() }, enabled = enabled) { Text("New chat") }
-                TextButton(onClick = { a.settingsError = ""; a.setup = true }, enabled = enabled) { Text("Settings") }
+                TextButton(onClick = { a.settingsError = ""; a.settingsNote = ""; a.setup = true }, enabled = enabled) { Text("Settings") }
             }
             HorizontalDivider()
             LaunchedEffect(a.entries.size, a.status, plan, picks.size, a.paused, a.working) {
@@ -296,12 +296,17 @@ private fun Settings(a: AssistantController) {
                 Text("With Picks on, a single visible body is shared automatically when nothing is picked. The model can request measurements and face or edge geometry for shared parts. Turn off Picks to withhold them.", fontSize = 12.sp)
                 Text("Auto checks a temporary model in stages. Each Send or Continue can make up to ${CommandBook.MAX_CALLS} billable requests, including retries and repeated attachments. With Picks on, measurements of new and picked parts can be shared. Tap Auto for a single request. New chat discards drafts.", fontSize = 12.sp)
                 if (a.settingsError.isNotBlank()) Text(a.settingsError, color = MaterialTheme.colorScheme.error)
+                if (a.settingsNote.isNotBlank()) Text(a.settingsNote, fontSize = 13.sp)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(onClick = {
+                    fun typed(): Provider? {
+                        a.settingsNote = ""
+                        a.settingsError = ""
                         val p = runCatching { Provider(format, endpoint.trim(), model.trim(), secret.trim(),outputLimit) }.getOrNull()
                         if (p == null) a.settingsError = "Enter an HTTPS URL with a path, a model ID and a valid key if required."
-                        else a.configure(p, keep)
-                    }, enabled = !a.settingsBusy) { Text("Use provider") }
+                        return p
+                    }
+                    Button(onClick = { typed()?.let { a.configure(it, keep) } }, enabled = !a.settingsBusy) { Text("Use provider") }
+                    OutlinedButton(onClick = { typed()?.let { a.testConnection(it) } }, enabled = !a.settingsBusy) { Text("Test · 1 small paid call") }
                     TextButton(onClick = { close() }, enabled = !a.settingsBusy) { Text("Cancel") }
                     TextButton(onClick = { a.configure(null, false) }, enabled = !a.settingsBusy) { Text("Forget") }
                 }

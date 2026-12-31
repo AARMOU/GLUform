@@ -23,11 +23,12 @@ internal object AgentReport {
         val input = number(usage,"input_tokens") ?: number(usage,"prompt_tokens")
         val output = number(usage,"output_tokens") ?: number(usage,"completion_tokens")
         val cached = number(usage,"cache_read_input_tokens") ?: number(usage?.optJSONObject("input_tokens_details"),"cached_tokens")
+        val stored = number(usage,"cache_creation_input_tokens")
         val blocks = data.optJSONArray("content") ?: data.optJSONArray("output")
         val tools = if (blocks != null) (0 until blocks.length()).count {
             blocks.optJSONObject(it)?.optString("type") in setOf("tool_use","function_call")
         } else choice?.optJSONObject("message")?.optJSONArray("tool_calls")?.length() ?: 0
         return "stop=${stop?.takeIf { it in allowedStops } ?: "other"} inputTokens=${input ?: -1} " +
-            "outputTokens=${output ?: -1} cachedTokens=${cached ?: -1} toolCalls=$tools"
+            "outputTokens=${output ?: -1} cachedTokens=${cached ?: -1} cacheWriteTokens=${stored ?: -1} toolCalls=$tools"
     }
 }
