@@ -75,7 +75,8 @@ internal class CadTurn(
                 "Use existing pick or draft references. Check the global step numbers."
             else -> "Check geometry and arguments. Use command help or try a simpler construction."
         }
-        return JSONObject().put("message","Trial rejected. Last checked draft unchanged. Retry only this stage. $reason")
+        return JSONObject().put("message","Trial rejected. Last checked draft unchanged. Retry only this stage.")
+            .put("guidance",reason)
             .put("failed_step",failed ?: JSONObject.NULL)
             .put("previous_proposal",input.toString().take(8000))
             .put("command_help",book.describe(names))
@@ -104,9 +105,11 @@ internal class CadTurn(
             }
             val reply = try { ask(round,more,context) } catch (e: RequestFailure) {
                 checkCurrent()
-                if (!more || e.repair == null || ++failures >= 4) return pause(e.display,round)
+                if (e.repair == null) return pause(e.display,round)
                 if (e.shorter) draft.shorten()
                 context.put("retry",JSONObject().put("message",e.repair))
+                failures++
+                if (!more || failures >= 4) return pause(e.display,round)
                 lastReason = e.display
                 progress(if (e.shorter) "Retrying with fewer steps…" else "Retrying a single tool call…")
                 continue
@@ -156,16 +159,22 @@ internal class CadTurn(
             }
             failures++
             if (!finish) draft.failed()
+            val advice = diagnostic(trial,edits)
             lastReason = if (finish) {
                 when {
                     draft.inSketch -> "The sketch is still open. Add sketch.finish before finishing."
                     !draft.ready -> "A checked stage is required. Correct any failed stage before finishing."
                     else -> "Finish requires an empty list of steps."
                 }
-            } else trial?.optString("error")?.takeIf { it.isNotBlank() }?.take(240)
-                ?: "Invalid CAD stage. Check the references, dimensions and stage length."
+            } else {
+                val step = advice.optInt("failed_step")
+                val label = if (step > 0) "Step $step failed. " else "The stage could not be built. "
+                label + advice.getString("guidance")
+            }
+            // Keep correction context on the final attempt too, so Continue knows
+            // exactly which stage to repair. Only sanitized text enters chat history.
+            context.put("retry",if (finish) JSONObject().put("message",lastReason) else advice)
             if (!more || failures >= 4) return pause(lastReason,round)
-            context.put("retry",if (finish) JSONObject().put("message",lastReason) else diagnostic(trial,edits))
             progress("Keeping checked work and correcting this stage…")
         }
         return pause(lastReason,rounds)

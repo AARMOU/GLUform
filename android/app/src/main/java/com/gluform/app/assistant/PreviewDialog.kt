@@ -40,7 +40,7 @@ private class PreviewHost(private val scene: Scene, initial: Camera, private val
 
 @Composable
 internal fun PreviewDialog(a: AssistantController, scene: Scene) {
-    val plan = a.pending ?: return
+    val plan = a.previewPlan ?: return
     Dialog(onDismissRequest = { a.preview = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize().systemBarsPadding()) {
             Column(Modifier.fillMaxSize()) {
@@ -52,7 +52,9 @@ internal fun PreviewDialog(a: AssistantController, scene: Scene) {
                 Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { a.preview = null }) { Text("Back to review") }
-                    Button(onClick = a::apply, enabled = a.fresh(plan)) { Text("Apply") }
+                    if (a.pending != null) {
+                        Button(onClick = a::apply, enabled = a.fresh(plan)) { Text("Apply") }
+                    } else Text("Draft only", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }

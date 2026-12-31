@@ -79,6 +79,35 @@ class AgentTest {
         }
     }
 
+    @Test fun pausedTrialKeepsRepairAdviceAndRedactsNativeText() {
+        runBlocking {
+            val draft=CadDraft()
+            val state=JSONObject()
+            var allow=false
+            val agent=CadTurn(ctx,book,false,true,{true},{ _,payload ->
+                if (allow || draft.count==0) checked(payload)
+                else JSONObject("""{"ok":false,"error":"Step 2: private-model-name doesn't intersect"}""")
+            },{})
+            val next=block.replace(":20",":35")
+            val pause=agent.run(state,draft) { i,_,_ ->
+                messages(tool(stage(if (i==1) block else next)))
+            }
+            assertTrue(pause.paused)
+            assertFalse(pause.answer.contains("private-model-name"))
+            assertFalse(state.toString().contains("private-model-name"))
+            assertTrue(state.getJSONObject("retry").getString("guidance").contains("overlap"))
+            assertEquals(1,draft.size)
+            allow=true
+            val done=agent.run(state,draft) { i,_,data ->
+                if (i==1) {
+                    assertEquals(2,data.getJSONObject("retry").getInt("failed_step"))
+                    messages(tool(stage(next)))
+                } else finish()
+            }
+            assertEquals(2,done.proposal!!.descriptions.size)
+        }
+    }
+
     @Test fun budgetAndOpenSketchPauseWithoutApplyThenResume() {
         runBlocking {
             val draft=CadDraft()

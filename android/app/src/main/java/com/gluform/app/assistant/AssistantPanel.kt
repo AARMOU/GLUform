@@ -108,6 +108,11 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                             Text("Open Settings to choose your model and HTTPS endpoint.")
                         } else if (a.paused && !a.working) {
                             Text(a.resumeLabel, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            a.previewPlan?.let { draftPlan ->
+                                OutlinedButton(onClick = a::inspect, enabled = a.fresh(draftPlan)) {
+                                    Text("Preview checked stages")
+                                }
+                            }
                         } else if (a.entries.isEmpty() && !a.working) {
                             Text("${Cad.book.size} CAD commands · Pick parts in the view or describe what to make.",
                                 fontSize = 13.sp)

@@ -65,7 +65,9 @@ internal class CadDraft {
             else -> error("Unknown draft operation")
         }
         val next = input.getJSONArray("steps")
-        val staged = agent && (explicit || count > 0)
+        // Some providers omit optional fields even when a schema requests them.
+        // A steps-only reply in Auto still has to pass the inspection round.
+        val staged = agent
         val maxSteps = if (staged) limit else CommandBook.SINGLE_LIMIT
         require(next.length() in 1..maxSteps)
         val first = keep.lastOrNull()?.end ?: 0

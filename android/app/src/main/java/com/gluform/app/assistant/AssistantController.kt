@@ -32,6 +32,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     private var active: Session? = null
     private var checkpoint by mutableStateOf<Session?>(null)
     val paused get() = checkpoint != null
+    val previewPlan get() = pending ?: checkpoint?.model?.let { if (it.inSketch) null else it.last }
     val resumeLabel get() = checkpoint?.let {
         if (current(it.info)) it.model.progress + (if (it.model.inSketch) " · sketch open" else "")
         else "Design or selection changed. Restore the picks or discard this draft."
@@ -318,7 +319,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     }
 
     fun inspect() {
-        val plan = pending ?: return
+        val plan = previewPlan ?: return
         if (!fresh(plan)) return
         val id = ++serial
         status = "Preparing a temporary model…"

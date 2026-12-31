@@ -127,7 +127,7 @@ class AssistantTest {
                 when(commands.size) {
                     1 -> JSONObject("""{"ok":true,"result":{"volume_mm3":196}}""")
                     2 -> JSONObject("""{"ok":false,"error":"Step 1 failed private-body"}""")
-                    else -> JSONObject("""{"ok":true,"result":{"before":1,"after":1}}""")
+                    else -> JSONObject("""{"ok":true,"result":{"before":1,"after":1,"draft":{"step_count":1,"sketch_open":false}}}""")
                 }
             },{})
             val outcome = turn.run(JSONObject()) { round,more,data ->
@@ -140,14 +140,18 @@ class AssistantTest {
                         assertTrue(data.toString().contains("position, diameter"))
                         Reply("",edits=steps(hole))
                     }
-                    else -> {
+                    3 -> {
                         assertEquals(1,data.getJSONObject("retry").getInt("failed_step"))
                         Reply("",edits=steps(drill))
                     }
+                    else -> {
+                        assertEquals(2,data.getJSONObject("draft").getInt("next_step"))
+                        Reply("",edits=steps().put("mode","finish"))
+                    }
                 }
             }
-            assertEquals(listOf("assistant.geometry","assistant.check","assistant.check"),commands)
-            assertEquals(3,outcome.calls)
+            assertEquals(listOf("assistant.geometry","assistant.stage","assistant.stage"),commands)
+            assertEquals(4,outcome.calls)
             assertTrue(checkNotNull(outcome.proposal).effect.contains("1 → 1"))
         }
     }
@@ -158,7 +162,7 @@ class AssistantTest {
             var calls = 0
             var checks = 0
             val turn = CadTurn(context,book,read==1,multi==1,{ stale==0 || calls==0 },{cmd,_ ->
-                assertEquals("assistant.check",cmd)
+                assertEquals(if (multi == 1) "assistant.stage" else "assistant.check",cmd)
                 checks++
                 JSONObject().put("ok",false)
             },{})
