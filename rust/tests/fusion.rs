@@ -427,3 +427,53 @@ fn recovery_writes_and_reopens_while_ai_is_blocked_and_draft_cancel_is_isolated(
     ok("assistant.undo",stamp());
     assert_eq!(sizes().len(),2);
 }
+
+#[test]
+fn checked_draft_reopens_offline_without_applying_or_changing_autosave() {
+    let _guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    cadbridge::reset();
+    ok("solid.box",json!({"length":10,"width":10,"height":6,"operation":"new"}));
+    let live = cadbridge::status();
+    let path = dir.path().join("draft.sc");
+    let payload = plan(json!([{"op":"box","length":3,"width":4,"height":5,"x":40,"y":0,"z":0}]),json!([]));
+    let input = json!({"destination":path,"stage":{"plan":payload,"geometry":true}});
+    // No public execute or proposed step may ask for a file write.
+    assert_eq!(run("assistant.checkpoint",input.clone())["ok"],false);
+    assert!(!path.exists());
+    let run_copy = |id, data:&serde_json::Value| -> serde_json::Value {
+        let bytes = cadbridge::assistant::work(id,"assistant.checkpoint",&data.to_string()).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let result = run_copy(100,&input);
+    assert_eq!(result["result"]["copy_saved"],true,"{result}");
+    assert_eq!(result["result"]["draft"]["step_count"],1);
+    assert!(!result["result"]["draft"].to_string().contains("draft.sc"));
+    assert_eq!(cadbridge::status(),live);
+    assert_eq!(sizes().len(),1);
+    let mut other = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::default());
+    other.execute("doc.open",&json!({"path":path})).unwrap();
+    let m = other.execute("inspect.measure",&json!({})).unwrap();
+    assert!((m["total"]["volume_mm3"].as_f64().unwrap()-660.0).abs()<0.001);
+    let original = std::fs::read(&path).unwrap();
+    let mut invalid = input.clone();
+    invalid["stage"]["plan"]["steps"][0]["op"] = json!("file.save_as");
+    assert!(cadbridge::assistant::work(101,"assistant.checkpoint",&invalid.to_string()).is_err());
+    let mut sketch = input.clone();
+    sketch["stage"]["plan"]["steps"]=json!([{"op":"cad","command":"sketch.create","params":{"plane":"XY"}}]);
+    let open=run_copy(102,&sketch);
+    assert_eq!(open["result"]["draft"]["sketch_open"],true);
+    assert!(open["result"]["copy_saved"].is_null());
+    assert_eq!(std::fs::read(&path).unwrap(),original);
+    assert_eq!(cadbridge::status(),live);
+    let mut broken = input.clone();
+    broken["destination"]=json!(path.join("missing.sc"));
+    let failed=run_copy(103,&broken);
+    assert_eq!(failed["result"]["copy_saved"],false);
+    assert_eq!(failed["result"]["draft"]["step_count"],1);
+    assert_eq!(cadbridge::status(),live);
+    ok("assistant.apply",payload);
+    assert_eq!(sizes().len(),2);
+    ok("assistant.undo",stamp());
+    assert_eq!(sizes().len(),1);
+}

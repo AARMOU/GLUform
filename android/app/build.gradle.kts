@@ -18,8 +18,8 @@ android {
     buildTypes {
         debug {
             // Install beside normal GLUform so device tests cannot remove existing designs.
-            applicationIdSuffix = ".diagnostics.agent3"
-            versionNameSuffix = "-diagnostics-agent3"
+            applicationIdSuffix = ".diagnostics.agent4"
+            versionNameSuffix = "-diagnostics-agent4"
         }
         release {
             isMinifyEnabled = false

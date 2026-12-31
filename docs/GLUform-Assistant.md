@@ -1,6 +1,6 @@
 # GLUform Assistant for Android
 
-The **GLUform Agent 3** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). This build installs beside Agent 2 and the earlier test apps. Save the design as a new `.sc` file from the old app, open the copy here, and set up the model again. The apps have separate storage and settings.
+The **GLUform Agent 4** Android test app can use a tool-capable model to plan and test a sequence of edits on the phone. The interaction follows the [SolidCraft agent chat guide](https://docs.solidcraft.io/guide/agent-chat.html). This build installs beside Agent 3 and the earlier test apps. Save the design as a new `.sc` file from the old app, open the copy here, and set up the model again. The apps have separate storage and settings.
 
 ## Connect a model
 
@@ -29,7 +29,15 @@ Use a model with native tool calling for edits. Use a vision-capable model for p
 
 With **Auto** on, the model can add a stage, revise its most recent stage, start over, or finish after reviewing the checked result. One stage starts with up to eight operations. The agent gets a fresh checkpoint after each stage. GLUform replays the whole draft against the original design on a temporary copy, returning numerical measurements and references to new geometry. A sketch can stay open between stages. It has to be closed before final review.
 
-If a response gets cut off, GLUform discards all its edits. Auto tries a smaller stage of up to two operations once within the remaining budget. A second cutoff without progress pauses the draft. **Continue** requests one operation at a time. When a complete batch fails at a known later step, GLUform can check the earlier steps independently and keep them in the draft for review. Truncated replies never enter the model. Overlapping edit calls are rejected together. The app can answer up to four read-only lookups together. Each Send or Continue stops after 12 provider calls, four unsuccessful correction attempts, or the time limit. If a draft exists you can add details and tap **Continue**, or **Discard**. When the sketch is closed, **Preview checked stages** shows the paused draft without letting it apply. Stopping a request can preserve successfully checked stages. A draft exists only in memory and is lost on app shutdown, document change or New chat. **Apply** still requires approval and the whole sequence can be undone at once.
+If a response gets cut off, GLUform discards all its edits. Auto tries a smaller stage of up to two operations once within the remaining budget. A second cutoff without progress pauses the draft. **Continue** requests one operation at a time. When a complete batch fails at a known later step, GLUform can check the earlier steps independently and keep them in the draft for review. Truncated replies never enter the model. Overlapping edit calls are rejected together. The app can answer up to four read-only lookups together. Each Auto send allows up to 12 provider calls. After 12 minutes GLUform stops starting calls and gives a request already in flight time to finish. Network and local CAD checks have separate timeouts.
+
+### Recover a paused job
+
+- **Save .sc copy** exports the latest checked design through the indicated step without contacting the provider. Choose a new filename, then use **File → Open** to edit the copy. This works even when the original document is busy or the picks changed.
+- **Review offline** shows the partial plan. Inspect the steps and use **Preview** before **Apply**. Only a closed, checked plan can be applied to the unchanged original design and matching picks. **Back** keeps the job paused. Applying ends that job, with one undo step. Unfinished work may be missing.
+- **Retry local check** reuses a complete reply if its local trial was interrupted. **Finish sketch locally** adds only sketch.finish at your request and checks the result. Neither action contacts the model. Incomplete provider replies are never executed.
+- **Continue** keeps the draft and asks the model for the next operation or review. It allows one billable request by default. Select Auto explicitly for up to 12. A timeout alone never triggers a paid retry. The provider may charge for a request sent before a timeout. No local recovery action can recover provider tokens.
+- The latest successful closed stage in Auto has a separate private recovery file on the phone. **AI → Save .sc copy** remains available after restart without an API key. A newer closed stage replaces that file. Apply, Decline or Discard removes the corresponding recovery file. If a write fails, the previous copy remains available. Export a copy before starting another job. An open sketch, a received but unchecked reply and the conversation live only in memory. Recovery after a restart preserves the model through the exported step. To restart AI work on that file, send a new prompt with the remaining instructions. Agent 4 cannot import a paused job from an earlier app's private memory.
 
 Tap **Auto** to use **Single request**. This limits each message to one provider call with a single complete proposal of up to 48 steps. Read only also uses one request.
 
@@ -51,7 +59,7 @@ The assistant cannot run scripts, operate the phone, choose files, export or sen
 
 - Anthropic Messages and Responses default to 16,384 output tokens per reply. In **Settings** choose 4k, 6k, 8k, 16k or 32k to suit your provider. A higher maximum permits longer and potentially more expensive replies. Chat Completions keeps its provider-defined limit.
 - The AI computes temporary changes, previews and the preparation of approved edits on a dedicated worker. Stop requests cooperative cancellation. A 90-second native job timeout prevents further automatic work on a slow trial. Some calculations may take longer to stop. GLUform waits for the worker to finish before admitting another job.
-- Background autosave writes a copy of the committed design without replacing the current file, changing its revision or committing the AI draft. It still uses the usual recovery and file-open checks. If the app leaves the foreground while an approved edit is being prepared, return to the design and tap Apply again. Drafts stay in memory only.
+- Background autosave writes a copy of the committed design without replacing the current file, changing its revision or committing the AI draft. It still uses the usual recovery and file-open checks. If the app leaves the foreground while an approved edit is being prepared, return to the design and tap Apply again. The separate offline draft never replaces the usual autosave.
 - The local diagnostics export includes AI round and stage counts, configured reply limit, reported token usage, stop category, HTTP status, timings, retries and CAD outcomes. Missing usage is recorded as -1. These AI events omit prompt text, credentials, images, provider hosts, model names, parameters, raw errors and response content. Review the full diagnostics export before sharing it.
 
 ## Data sent on Send
@@ -62,7 +70,7 @@ The assistant cannot run scripts, operate the phone, choose files, export or sen
 | Chat history, initially on | Up to six recent text exchanges and edit outcomes. Previous images are excluded. Text can contain details from earlier attachments. |
 | Picks, initially on | Numbered selections including the sole visible body when there is no explicit pick. Shares mesh sizes, applicable hit points and normals. Tool lookups and stage checks can also share numeric geometry and measurements of those parts and newly created bodies. |
 | Dimensions, initially off | Visible bounds and counts, bounds of shared bodies and recent sketch and timeline IDs, types and numeric details. Read only can include measurements of a single shared part. Mesh estimates can differ from exact geometry. |
-| Auto, initially on | Up to 12 billable requests to the chosen provider for each Send or Continue. A follow-up can repeat the original inputs, including images, with command help, geometry, or a failed proposal and a correction request. Turn this off for one request. |
+| Auto, initially on | Up to 12 billable requests for a new Auto job. Continue defaults to one request. A follow-up can repeat the original inputs, including images, with command help, geometry, or a failed proposal and a correction request. Turn this off for one request. |
 | View, initially off | A JPEG of the CAD surface for this turn |
 | Photo, initially empty | A selected PNG, JPEG or WebP of up to 16 MiB, resized and re-encoded as JPEG |
 
@@ -78,3 +86,7 @@ The automated fixture uses synthetic model replies and the desktop CAD bridge to
 - On the Fold, test both displays, rotation, the keyboard, chat visibility, preview dismissal and cancellation during a request. Verify provider changes and the optional saved-key round trip without logging secrets.
 - Start with a disposable part. Verify a text-only request, one proposed edit, a declined edit and a complete undo. Change picks while a request is pending. Confirm the stale proposal cannot apply. Test timeout, denied access, malformed output and loss of connectivity.
 - For real designs over 100 MB, check device memory at import and preview, body count, accessible Move / Copy fields, a face pull, Save As, autosave recovery and reopening with the original archive removed. A temporary preview may use substantial additional memory.
+
+## Backlog
+
+- [ ] **Live AI modeling** — Animate the actual checked sketch, extrusion and cut operations on a temporary canvas as stages arrive. Show provider waits separately, preserve the last checked view on a pause or timeout, support skipping animation separately from stopping the job, and keep Apply explicit. Fall back to a static stage preview on large designs.

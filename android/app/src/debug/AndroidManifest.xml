@@ -2,5 +2,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <!-- Install beside both the regular app and older field-test builds. -->
-    <application android:label="GLUform Agent 3" tools:replace="android:label" />
+    <application android:label="GLUform Agent 4" tools:replace="android:label" />
 </manifest>

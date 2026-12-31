@@ -311,7 +311,7 @@ internal class ModelCall(private val report: (String,String) -> Unit = {_,_ ->})
         } catch (e: RequestFailure) {
             throw e
         } catch (_: SocketTimeoutException) {
-            throw RequestFailure("Provider timed out. No changes applied.")
+            throw RequestFailure("Provider timed out. No automatic retry. Nothing applied.")
         } catch (_: SSLException) {
             throw RequestFailure("Could not verify the HTTPS connection.")
         } catch (_: IOException) {

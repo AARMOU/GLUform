@@ -53,8 +53,10 @@ internal fun PreviewDialog(a: AssistantController, scene: Scene) {
                     verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { a.preview = null }) { Text("Back to review") }
                     if (a.pending != null) {
-                        Button(onClick = a::apply, enabled = a.fresh(plan)) { Text("Apply") }
-                    } else Text("Draft only", style = MaterialTheme.typography.labelMedium)
+                        Button(onClick = a::apply, enabled = a.fresh(plan)) { Text(if (a.partialReview) "Apply checked steps" else "Apply") }
+                    } else OutlinedButton(onClick = { a.preview = null; a.reviewChecked() }, enabled = a.fresh(plan)) {
+                        Text("Review offline")
+                    }
                 }
             }
         }

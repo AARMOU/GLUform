@@ -97,7 +97,7 @@ internal class CadTurn(
         val input = JSONObject().put("mode","stage").put("steps",prefix).put("note","Checked prefix. Repair next operation.")
         val part = try { draft.candidate(input,info,book,true) } catch (_: Exception) { return 0 }
         checkCurrent()
-        val probe = native("assistant.stage",envelope(part.plan).toString())
+        val probe = draft.trial(part) { native("assistant.stage",envelope(it).toString()) }
         checkCurrent()
         if (!probe.optBoolean("ok")) return 0
         draft.accept(part,probe.getJSONObject("result"))
@@ -108,9 +108,15 @@ internal class CadTurn(
     }
 
     suspend fun run(context: JSONObject, draft: CadDraft = CadDraft(),
+                    budget: Int = CommandBook.MAX_CALLS,
+                    timeLeft: () -> Boolean = { true },
                     ask: suspend (Int, Boolean, JSONObject) -> Reply): TurnResult {
         val agent = allowFollowups && !readOnly
-        val rounds = if (agent) CommandBook.MAX_CALLS else 1
+        require(budget in 1..CommandBook.MAX_CALLS)
+        // A single paid continuation is still a staged job, including its original
+        // references. It cannot make another provider request, even for repairs.
+        val rounds = if (agent) budget else 1
+        check(draft.interrupted == null)
         var failures = 0
         var cutoffs = 0
         var lastReason = "Request limit reached."
@@ -125,6 +131,9 @@ internal class CadTurn(
         }
         for (round in 1..rounds) {
             checkCurrent()
+            if (round > 1 && !timeLeft()) {
+                return pause("Job time limit reached. Stopped before another provider call.",round-1)
+            }
             val more = round < rounds && cutoffs==0
             report("ai.round","round=$round stages=${draft.count} steps=${draft.size} stageLimit=${draft.limit} sketchOpen=${draft.inSketch}")
             if (agent) {
@@ -178,7 +187,7 @@ internal class CadTurn(
             progress("Checking stage ${draft.count+1} on a temporary design…")
             val candidate = try { draft.candidate(edits,info,book,agent) } catch (_: Exception) { null }
             val trial = candidate?.let {
-                if (it.staged) native("assistant.stage",envelope(it.plan).toString())
+                if (it.staged) draft.trial(it) { plan -> native("assistant.stage",envelope(plan).toString()) }
                 else native("assistant.check",it.plan.payload)
             }
             checkCurrent()

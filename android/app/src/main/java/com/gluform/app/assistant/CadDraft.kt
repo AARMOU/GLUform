@@ -16,6 +16,10 @@ internal class CadDraft {
     private var steps = JSONArray()
     private var checked: Proposal? = null
     private var needsRepair = false
+    // Only complete, schema-validated calls survive an interrupted local trial.
+    // This candidate is never part of the checked plan until the trial succeeds.
+    var interrupted: Candidate? = null
+        private set
     var limit = CommandBook.STAGE_LIMIT
         private set
     val count get() = stages.size
@@ -23,7 +27,49 @@ internal class CadDraft {
     val last get() = checked
     val inSketch get() = facts.optBoolean("sketch_open")
     val ready get() = checked != null && !inSketch && !needsRepair
-    val progress get() = "$count checked stages · $size steps"
+    val progress get() = "$count checked " + (if (count==1) "stage" else "stages") +
+        " · $size " + (if (size==1) "step" else "steps")
+    val localReview get() = checked?.takeUnless { inSketch }?.let {
+        it.copy(effect = "Partial draft · only the checked steps below will be applied. Verify the result.\n" + it.effect)
+    }
+
+    suspend fun trial(candidate: Candidate, run: suspend (Proposal) -> JSONObject): JSONObject {
+        interrupted = candidate.takeIf { it.staged }
+        val reply = run(candidate.plan)
+        if (!reply.optBoolean("ok")) interrupted = null
+        return reply
+    }
+
+    // A paused, open sketch cannot be applied. Only an explicit local action
+    // may append this one command. It must pass the same full native trial.
+    fun offerFinishSketch(info: RequestContext, book: CommandBook): Boolean {
+        if (!inSketch || interrupted != null || checked?.context != info) return false
+        val finish = JSONObject().put("op","cad").put("command","sketch.finish").put("params",JSONObject())
+        val request = JSONObject().put("mode","stage").put("steps",JSONArray().put(finish))
+            .put("note","User closed the sketch on the phone.")
+        interrupted = runCatching { candidate(request,info,book,true) }.getOrNull()
+        return interrupted != null
+    }
+
+    suspend fun retryCheck(context: JSONObject, valid: () -> Boolean,
+                           native: suspend (String, String) -> JSONObject): Boolean {
+        val saved = interrupted ?: return false
+        if (!valid()) return false
+        val response = trial(saved) { plan ->
+            native("assistant.stage", JSONObject().put("plan", JSONObject(plan.payload))
+                .put("geometry",plan.context.shareSelection).toString())
+        }
+        if (!valid()) return false
+        if (!response.optBoolean("ok")) {
+            failed()
+            context.put("retry",JSONObject().put("message","Local trial rejected. Correct the next stage."))
+            return false
+        }
+        accept(saved,response.getJSONObject("result"))
+        context.remove("requested_references")
+        context.remove("retry")
+        return true
+    }
 
     fun failed() { needsRepair = true }
     fun shorten() { limit = if (limit>2) 2 else 1 }
@@ -100,6 +146,7 @@ internal class CadDraft {
                 append(plan.context.targets.mapIndexed { i,t -> "#${i+1} ${t.kind} · ${t.body.take(54)}" }.joinToString("   "))
             }
         }
+        interrupted = null
         stages = candidate.stages
         steps = nextSteps
         facts = state

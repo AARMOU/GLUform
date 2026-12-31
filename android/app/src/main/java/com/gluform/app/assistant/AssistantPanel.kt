@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -50,6 +51,25 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
         if (uri != null && photoFor == Cad.design.uid) a.reference(uri)
         photoFor = null
     }
+    var exporting by rememberSaveable { mutableStateOf<String?>(null) }
+    val saveDraft = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val name = exporting
+        exporting = null
+        if (uri != null && name != null) a.exportCopy(name,uri)
+    }
+    var confirmDiscard by remember { mutableStateOf(false) }
+    if (confirmDiscard) {
+        val job = a.paused
+        AlertDialog(onDismissRequest = { confirmDiscard = false },
+            title = { Text(if (job) "Discard paused job?" else "Delete the offline copy?") },
+            text = { Text(if (job) "The remaining job and its checked copy will be lost. Your applied design stays unchanged."
+                else "The separate recovery file on this phone will be removed.") },
+            confirmButton = { TextButton(onClick = {
+                confirmDiscard = false
+                if (job) a.discard() else a.forgetCopy()
+            }) { Text(if (job) "Discard" else "Delete") } },
+            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Keep") } })
+    }
     val list = rememberLazyListState()
     val plan = a.pending
     val service = a.provider
@@ -63,11 +83,12 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                         fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (a.canUndo) TextButton(onClick = a::undo, enabled = a.canUseDesign) { Text("Undo") }
-                TextButton(onClick = { a.clear() }, enabled = !a.working && !a.settingsBusy) { Text("New chat") }
+                TextButton(onClick = { a.clear() }, enabled = enabled) { Text("New chat") }
                 TextButton(onClick = { a.settingsError = ""; a.setup = true }, enabled = enabled) { Text("Settings") }
             }
             HorizontalDivider()
-            LaunchedEffect(a.entries.size, a.status, plan, picks.size) {
+            LaunchedEffect(a.entries.size, a.status, plan, picks.size, a.paused, a.working) {
+                if (a.paused || plan != null) focus.clearFocus()
                 list.scrollToItem(a.entries.size)
             }
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(vertical = 6.dp),
@@ -89,6 +110,35 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                 }
                 item {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (a.paused && !a.working && plan == null) {
+                            Text(a.resumeLabel, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            if (a.copyFailed) Text("Latest check is in memory only. Could not update the offline file.",fontSize=13.sp)
+                            if (a.retryAvailable) {
+                                Text("Received steps still need a local check. No model call.",fontSize=13.sp)
+                                Button(onClick = { a.retryLocal() }, enabled = a.canRetry) { Text("Retry local check") }
+                            } else if (a.openSketch) {
+                                Text("Close and check the sketch on this phone for offline review.",fontSize=13.sp)
+                                Button(onClick = { a.retryLocal(true) }, enabled = a.canRetry) { Text("Finish sketch locally") }
+                            }
+                            a.previewPlan?.let { partial ->
+                                Text("Review or save checked work without a model call.",fontSize=13.sp)
+                                Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                                    Button(onClick = a::reviewChecked, enabled = a.fresh(partial)) { Text("Review offline") }
+                                    OutlinedButton(onClick = a::inspect, enabled = a.fresh(partial)) { Text("Preview") }
+                                }
+                            }
+                        }
+                        if (!a.working && plan == null) a.offlineCopy?.let { copy ->
+                            Text(if (a.thisDraftCopy) "Offline copy through step ${copy.steps}"
+                                else "Previous AI draft · ${copy.steps} steps · save before starting a new job",fontSize=13.sp)
+                            Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedButton(onClick = {
+                                    exporting = copy.file.name
+                                    saveDraft.launch("GLUform-checked-${copy.steps}-steps.sc")
+                                }) { Text("Save .sc copy") }
+                                if (!a.thisDraftCopy && !a.paused) TextButton(onClick = { confirmDiscard = true }) { Text("Delete copy") }
+                            }
+                        }
                         if (plan != null) {
                             Text("Review ${plan.descriptions.size} edits · ${plan.stageEnds.size} stages",
                                 fontWeight = FontWeight.Bold)
@@ -106,14 +156,7 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                                 color = MaterialTheme.colorScheme.error)
                         } else if (service == null) {
                             Text("Open Settings to choose your model and HTTPS endpoint.")
-                        } else if (a.paused && !a.working) {
-                            Text(a.resumeLabel, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            a.previewPlan?.let { draftPlan ->
-                                OutlinedButton(onClick = a::inspect, enabled = a.fresh(draftPlan)) {
-                                    Text("Preview checked stages")
-                                }
-                            }
-                        } else if (a.entries.isEmpty() && !a.working) {
+                        } else if (!a.paused && a.entries.isEmpty() && !a.working) {
                             Text("${Cad.book.size} CAD commands · Pick parts in the view or describe what to make.",
                                 fontSize = 13.sp)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -122,9 +165,7 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                                 }
                             }
                         }
-                        if (!a.canUseDesign && !a.working) Text(
-                            if (Cad.form != null || Cad.sketch != null) "Hide AI and finish or cancel the open tool first."
-                            else "Waiting for the design to finish loading.", fontSize = 13.sp)
+                        if (!a.working) a.designBlocker?.let { Text(it,fontSize=13.sp) }
                         if (picks.size > CommandBook.PICKS && a.shareSelection) Text("Share up to 32 picks. Clear some or turn off Picks.", fontSize = 13.sp)
                         if (a.automatic && plan == null && !a.paused && !a.working) Text(
                             "#1 · Only visible body · ${Cad.scene.bodies.single().name.take(50)}", fontSize = 12.sp)
@@ -139,15 +180,19 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
             if (plan != null) {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (a.canStop) OutlinedButton(onClick = a::stop) { Text("Stop") }
-                    else TextButton(onClick = a::deny, enabled = !a.working) { Text("Decline") }
+                    else TextButton(onClick = a::deny, enabled = !a.working) { Text(if (a.partialReview) "Back" else "Decline") }
                     OutlinedButton(onClick = a::inspect, enabled = a.fresh(plan)) { Text("Preview") }
-                    Button(onClick = a::apply, enabled = a.fresh(plan)) { Text("Apply") }
+                    Button(onClick = a::apply, enabled = a.fresh(plan)) { Text(if (a.partialReview) "Apply ${plan.descriptions.size} steps" else "Apply") }
                 }
             } else {
                 if (a.paused) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = a::discard, enabled = !a.working) { Text("Discard") }
-                        Text("Continue uses up to ${a.requestBudget} more billable requests with the same inputs.",fontSize=12.sp)
+                        TextButton(onClick = { confirmDiscard = true }, enabled = !a.working) { Text("Discard") }
+                        if (!a.retryAvailable) {
+                            Checkbox(checked = a.resumeAuto, onCheckedChange = { a.resumeAuto = it }, enabled = !a.working)
+                            Text(if (a.resumeAuto) "Auto on · up to ${a.requestBudget} paid calls"
+                                else "Allow up to ${CommandBook.MAX_CALLS} calls instead of 1",fontSize=12.sp)
+                        }
                     }
                 } else {
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -177,13 +222,19 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
                         FilterChip(a.historyEnabled, { a.historyEnabled = !a.historyEnabled }, label = { Text("Chat history") }, enabled = enabled)
                     }
                 }
-                Row(Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                if (!a.retryAvailable || a.working) Row(Modifier.fillMaxWidth().padding(bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedTextField(a.draft, { if (it.length <= 6000) a.draft = it },
                         enabled = !a.working, modifier = Modifier.weight(1f), maxLines = 3,
                         placeholder = { Text(if (a.paused) "Optional details" else if (a.readOnly) "Ask about the design" else "Describe a change") })
                     if (a.canStop) OutlinedButton(onClick = a::stop) { Text("Stop") }
-                    else Button(onClick = { focus.clearFocus(); a.send() }, enabled = a.canSend) { Text(if (a.paused) "Continue" else "Send") }
+                    else Button(onClick = { focus.clearFocus(); a.send() }, enabled = a.canSend) {
+                        Text(when {
+                            !a.paused -> "Send"
+                            a.resumeAuto -> "Continue · Auto"
+                            else -> "Continue · 1 paid call"
+                        }, fontSize = 13.sp)
+                    }
                 }
             }
         }

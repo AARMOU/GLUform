@@ -68,7 +68,7 @@ internal class CadWorker(
     }
 
     suspend fun query(cmd: String, payload: String): JSONObject {
-        require(cmd in setOf("assistant.geometry","assistant.check","assistant.stage"))
+        require(cmd in setOf("assistant.geometry","assistant.check","assistant.stage","assistant.checkpoint"))
         return submit(cmd,payload) { JSONObject(it.toString(Charsets.UTF_8)) }
     }
 

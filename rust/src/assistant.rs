@@ -386,6 +386,29 @@ pub fn work(ticket:u64, cmd:&str, payload:&str) -> Checked<Vec<u8>> {
         if cmd=="assistant.preview" { return preview(payload); }
         let plan:Value=serde_json::from_str(payload).map_err(|_|BAD)?;
         let result = match cmd {
+            // Only the local worker constructs this outer envelope. It is not
+            // registered with execute(), the tool catalog or the stage schema.
+            "assistant.checkpoint" => {
+                exact(&plan, &["stage","destination"])?;
+                let stage = &plan["stage"];
+                exact(stage, &["plan","geometry"])?;
+                let dest = plan["destination"].as_str().ok_or(BAD)?;
+                let input = &stage["plan"];
+                let source = capture(input)?;
+                let (mut checked,mut result) = evaluate(&source,input,Some(stage))?;
+                if progress::cancelled() { return Err("CAD check stopped.".into()); }
+                // Save the already checked scratch model without redoing expensive
+                // operations. Never mark the working document saved. Only the host
+                // can supply the private staging path. An open sketch stays in RAM.
+                if checked.active_sketch.is_none() {
+                    checked.set_command_check(source.command_check());
+                    let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                        checked.execute("file.save_as",&json!({"path":dest,"overwrite":true})).is_ok()
+                    )).unwrap_or(false);
+                    result["copy_saved"] = json!(saved);
+                }
+                result
+            }
             "assistant.prepare" => {
                 let ready=prepare(ticket,&plan)?;
                 let mut slot=READY.lock().unwrap_or_else(|e|e.into_inner());

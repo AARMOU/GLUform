@@ -20,6 +20,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.json.JSONArray
+import java.io.File
 
 internal data class ChatEntry(val question: String, val answer: String, val result: String = "",
                               val usedImage: Boolean = false, val outcome: String = "", val calls: Int = 1)
@@ -29,19 +30,38 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     private class Session(
         val info: RequestContext, val question: String, val context: JSONObject,
         val pictures: List<String>, val past: List<Exchange>, val model: CadDraft = CadDraft()
-    )
+    ) {
+        var copy: OfflineDrafts.Copy? = null
+        var copyFailed = false
+        var logged = false
+        var attempts = 0
+    }
     private var active: Session? = null
     private var checkpoint by mutableStateOf<Session?>(null)
     val paused get() = checkpoint != null
     val previewPlan get() = pending ?: checkpoint?.model?.let { if (it.inSketch) null else it.last }
     val resumeLabel get() = checkpoint?.let {
-        if (current(it.info)) it.model.progress + (if (it.model.inSketch) " · sketch open" else "")
-        else "Design or selection changed. Restore the picks or discard this draft."
+        when {
+            it.info.stamp != Cad.design -> "Design changed. Use the separate .sc copy if available."
+            !current(it.info) -> "Restore the original picks to continue or save a copy."
+            else -> it.model.progress + (if (it.model.inSketch) " · sketch open" else "")
+        }
     }.orEmpty()
-    val requestBudget get() = if (allowFollowups && !readOnly) CommandBook.MAX_CALLS else 1
+    var resumeAuto by mutableStateOf(false)
+    val requestBudget get() = if (allowFollowups && !readOnly && (!paused || resumeAuto)) CommandBook.MAX_CALLS else 1
+    val retryAvailable get() = checkpoint?.model?.interrupted != null
+    val openSketch get() = checkpoint?.model?.inSketch == true
+    val canRetry get() = !working && canUseDesign && checkpoint?.let { current(it.info) } == true
+    val partialReview get() = paused && pending != null
+    val copyFailed get() = checkpoint?.copyFailed == true
 
     private val app = context.applicationContext
     private val storage = ProviderStore(app)
+    private val copies = OfflineDrafts(File(app.noBackupFilesDir,"checked-draft-v1"))
+    private var reviewCopy: OfflineDrafts.Copy? = null
+    var offlineCopy by mutableStateOf<OfflineDrafts.Copy?>(null)
+        private set
+    val thisDraftCopy get() = offlineCopy != null && (checkpoint?.copy == offlineCopy || reviewCopy == offlineCopy)
     private var loaded = false
     private var uid by mutableStateOf(-1L)
     private var serial = 0L
@@ -77,9 +97,15 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     var preview by mutableStateOf<Scene?>(null)
     val entries = mutableStateListOf<ChatEntry>()
     val canStop get() = working && job != null
-    val canUseDesign get() = uid >= 0L && uid == Cad.design.uid && Cad.busy == 0 && Cad.sketch == null && Cad.form == null
+    val designBlocker get() = when {
+        uid < 0L || uid != Cad.design.uid -> "The design is opening."
+        Cad.busy > 0 -> "CAD is busy. Review and Continue unlock when it finishes."
+        Cad.sketch != null || Cad.form != null -> "Hide AI and close the open tool first."
+        else -> null
+    }
+    val canUseDesign get() = designBlocker == null
     val canSend get() = provider != null && !settingsBusy && !working && pending == null &&
-        (checkpoint?.let { current(it.info) } ?: draft.isNotBlank()) && canUseDesign &&
+        !retryAvailable && (checkpoint?.let { current(it.info) } ?: draft.isNotBlank()) && canUseDesign &&
         (!shareSelection || Cad.selection.size <= CommandBook.PICKS)
 
     fun show() {
@@ -90,6 +116,10 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         settingsBusy = true
         scope.launch {
             try {
+                offlineCopy = withContext(Dispatchers.IO) {
+                    if (!CadWorker.phone.occupied) copies.cleanInterruptedWrites()
+                    copies.latest()
+                }
                 provider = withContext(Dispatchers.IO) { storage.read() }
                 remembered = provider != null
             } catch (e: CancellationException) { throw e }
@@ -97,7 +127,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                 settingsError = "The saved connection could not be unlocked. Forget it or enter a key again."
             } finally {
                 settingsBusy = false
-                if (provider == null && visible) setup = true
+                if (provider == null && visible && offlineCopy == null) setup = true
             }
         }
     }
@@ -129,6 +159,8 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     fun clear() {
         stop()
         checkpoint = null
+        resumeAuto = false
+        reviewCopy = null
         entries.clear()
         draft = ""
         status = ""
@@ -141,17 +173,107 @@ internal class AssistantController(context: Context, private val scope: Coroutin
     }
 
     private fun preserve() {
-        active?.takeIf { it.model.count>0 && current(it.info) }?.let {
+        active?.takeIf { (it.model.count>0 || it.model.interrupted != null) && it.info.stamp.uid == Cad.design.uid }?.let {
             checkpoint = it
+            resumeAuto = false
+            if (!it.logged) {
+                // A timeout outside CadTurn still owns a chat row. Recovery must
+                // never overwrite a previous job's Apply or Undo receipt.
+                if (entries.size >= 48) entries.removeAt(0)
+                entries.add(ChatEntry(it.question,"Paused before completion.",usedImage=it.pictures.isNotEmpty(),calls=it.attempts))
+                it.logged = true
+            }
             draft = ""
             photo = null
             shareView = false
         }
     }
 
-    fun discard() {
+    private fun removeCopy(item: OfflineDrafts.Copy?) {
+        if (item == null || item != offlineCopy) return
+        if (item.file.delete() || !item.file.exists()) offlineCopy = null
+        else status = "Could not remove the offline copy."
+    }
+
+    fun forgetCopy() {
+        if (!working && !thisDraftCopy) removeCopy(offlineCopy)
+    }
+
+    fun exportCopy(name: String, to: Uri) {
+        val item = offlineCopy?.takeIf { it.file.name == name } ?: return
         if (working) return
+        val id = ++serial
+        working = true
+        status = "Saving the checked design locally…"
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    item.file.inputStream().use { input ->
+                        checkNotNull(app.contentResolver.openOutputStream(to,"wt")).use { output ->
+                            check(input.copyTo(output) == item.file.length())
+                        }
+                    }
+                }
+                if (id == serial) status = "Saved a separate .sc design. Open it from File. No model call."
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { if (id == serial) status = "Could not export. Your offline copy is still available." }
+            finally { if (id == serial) working = false }
+        }
+    }
+
+    private suspend fun checkStage(session: Session, id: Long, command: String, payload: String): JSONObject {
+        val worker = CadWorker.phone
+        if (command != "assistant.stage") return worker.query(command,payload)
+        return copies.check(payload,{ id == serial && current(session.info) },worker::query) { saved ->
+            session.copyFailed = saved == null
+            if (saved != null) {
+                session.copy = saved
+                offlineCopy = saved
+            }
+            Diagnostics.event("ai.copy","saved=${saved!=null} steps=${saved?.steps ?: 0}")
+        }
+    }
+
+    fun retryLocal(closeSketch: Boolean = false) {
+        val session = checkpoint ?: return
+        if (!canRetry || pending != null) return
+        if (closeSketch) {
+            if (!session.model.offerFinishSketch(session.info,Cad.book)) {
+                status = "Could not close this sketch locally. Your draft stays open."
+                return
+            }
+        } else if (!retryAvailable) return
+        val id = ++serial
+        working = true
+        status = if (closeSketch) "Checking sketch closure…" else "Checking received steps again on this phone…"
+        job = scope.launch {
+            try {
+                val ok = session.model.retryCheck(session.context,
+                    { id == serial && current(session.info) && canUseDesign },
+                    { cmd,data -> checkStage(session,id,cmd,data) })
+                if (id == serial) status = if (ok) "Local check passed. No model call."
+                    else "The trial did not pass. Earlier checked steps are unchanged."
+            } catch (e: CancellationException) { throw e }
+            catch (e: RequestFailure) { if (id == serial) status = e.display }
+            catch (_: Exception) { if (id == serial) status = "Check interrupted. No model call." }
+            finally { if (id == serial) { working = false; job = null } }
+        }
+    }
+
+    fun reviewChecked() {
+        val session = checkpoint ?: return
+        val partial = session.model.localReview ?: return
+        if (pending != null || !fresh(partial)) return
+        pending = partial
+        reviewCopy = session.copy
+        status = "Local review. Back keeps the job paused. Apply ends this job."
+    }
+
+    fun discard() {
+        if (working || pending != null) return
+        removeCopy(checkpoint?.copy)
         checkpoint = null
+        resumeAuto = false
         draft = ""
         status = "Draft discarded. No changes applied."
     }
@@ -209,6 +331,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
             return
         }
         val saved = checkpoint
+        val budget = requestBudget
         val addition = draft.trim()
         val question = saved?.question ?: addition
         val info = saved?.info ?: RequestContext(Cad.design, if (shareSelection) targets() else emptyList(), shareSummary, shareSelection, automatic)
@@ -228,7 +351,7 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         val traceId = System.nanoTime()
         val report: (String,String) -> Unit = { event, data -> Diagnostics.event(event,"turn=$traceId $data") }
         val call = ModelCall(report)
-        report("ai.turn.begin","budget=$requestBudget resume=${saved!=null} readOnly=$read")
+        report("ai.turn.begin","budget=$budget resume=${saved!=null} readOnly=$read")
         request = call
         working = true
         status = if (includeView) "Capturing the CAD view…" else "Preparing request…"
@@ -267,18 +390,24 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                     context.put("user_clarifications",details)
                 }
                 active = session
+                session.logged = false
+                session.attempts = 0
                 val turn = CadTurn(info,book,read,multi,
                     valid = { id == serial && isActive && current(info) && canUseDesign },
-                    native = { command, payload -> CadWorker.phone.query(command, payload) },
+                    native = { command, payload -> checkStage(session,id,command,payload) },
                     progress = { if (id == serial) status = it },report=report)
-                val outcome = withTimeout(if (multi && !read) 720_000L else 180_000L) {
-                    turn.run(context,session.model) { round, more, input ->
+                // Check the 12 minute budget between paid calls. Give a reply
+                // already in flight time to arrive and finish its local check.
+                val deadline = System.nanoTime() + 720_000_000_000L
+                val outcome = withTimeout(if (multi && !read) 1_170_000L else 420_000L) {
+                    turn.run(context,session.model,budget,{ System.nanoTime() - deadline < 0 }) { round, more, input ->
                         val checked = if (session.model.count > 0) " · ${session.model.progress}" else ""
-                        status = "Request $round of $requestBudget$checked · ${service.uri.host}…"
+                        status = "Request $round of $budget$checked · ${service.uri.host}…"
                         val body = withContext(Dispatchers.Default) {
                             ModelApi.request(service,session.past,question,input,pictures,read,book,more)
                         }
                         if (id != serial || !current(info) || !canUseDesign) throw RequestFailure("The model or picks changed. Send again.")
+                        session.attempts = round
                         withContext(Dispatchers.IO) { call.send(service,body,read,round) }
                     }
                 }
@@ -287,21 +416,25 @@ internal class AssistantController(context: Context, private val scope: Coroutin
                 report("ai.turn.end","requests=${outcome.calls} paused=${outcome.paused} review=${proposal!=null} steps=${session.model.size}")
                 if (entries.size >= 48) entries.removeAt(0)
                 pending = proposal
+                reviewCopy = if (proposal != null) session.copy else null
                 checkpoint = session.takeIf { outcome.paused }
+                resumeAuto = false
+                session.logged = true
                 val sent = if (saved == null) question else addition.ifBlank { "Continue the draft" }
                 entries.add(ChatEntry(sent, outcome.answer, usedImage = pictures.isNotEmpty(), calls = outcome.calls))
                 draft = ""
                 photo = null
                 shareView = false
                 status = when {
-                    outcome.paused -> "Draft paused. Continue or add details below."
+                    outcome.paused && outcome.answer.contains("timed out",ignoreCase=true) -> "Timed out. No automatic retry."
+                    outcome.paused -> "Paused. Nothing has been applied."
                     proposal != null -> ""
                     else -> "Reply only. No design changes."
                 }
             } catch (_: TimeoutCancellationException) {
                 call.stop()
-                report("ai.turn.timeout","budget=$requestBudget")
-                if (id == serial) status = "Provider timed out. No changes applied."
+                report("ai.turn.timeout","budget=$budget")
+                if (id == serial) status = "Job time limit reached. No automatic retry. Nothing applied."
             } catch (e: CancellationException) { throw e }
             catch (e: RequestFailure) { if (id == serial) status = e.display }
             catch (_: Exception) { if (id == serial) status = "Could not finish the request. Check the view, picks and connection." }
@@ -325,8 +458,14 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         if (working || pending == null) return
         preview = null
         pending = null
-        record("Declined. No changes applied.")
-        status = ""
+        if (paused) {
+            status = "Draft still paused."
+        } else {
+            removeCopy(reviewCopy)
+            record("Declined. No changes applied.")
+            status = ""
+        }
+        reviewCopy = null
     }
 
     fun inspect() {
@@ -390,7 +529,12 @@ internal class AssistantController(context: Context, private val scope: Coroutin
             record("Applied $count " + (if (count == 1) "change" else "changes") + " · one undo step",
                 "Applied on the phone. Earlier target numbers are no longer valid. Steps: $steps")
             pending = null
+            checkpoint = null
+            resumeAuto = false
+            draft = ""
             status = ""
+            removeCopy(reviewCopy)
+            reviewCopy = null
             Cad.selection.clear()
             if (r.optInt("after") > r.optInt("before") || Cad.scene.bodies.isEmpty() ||
                 steps.getJSONObject(0).getString("op") in setOf("box", "cylinder", "sphere")) Cad.fit() else Cad.push()
