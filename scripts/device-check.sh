@@ -8,6 +8,10 @@ adb install -r device/app.apk || exit 1
 adb install -r device/test.apk || exit 1
 adb shell settings put secure show_ime_with_hard_keyboard 1
 adb shell pm grant $app android.permission.POST_NOTIFICATIONS
+# The emulator's own home screen can be slow. Its warnings must not cover the app.
+adb shell settings put global hide_error_dialogs 1
+adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null
+sleep 20
 adb logcat -c
 failed=0
 for shape in unfolded:1856x2160 cover:968x2376; do

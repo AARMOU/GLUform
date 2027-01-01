@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -51,16 +52,13 @@ internal fun rememberAssistant(): AssistantController {
 @Composable private fun Heading(text: String) = Text(text,fontSize = 16.sp,fontWeight = FontWeight.Bold)
 
 @Composable
-private fun Choice(title: String, detail: String, on: Boolean, tap: () -> Unit) {
-    OutlinedButton(onClick = tap,modifier = Modifier.fillMaxWidth().semantics { stateDescription = if (on) "Selected" else "Not selected" },
-        shape = MaterialTheme.shapes.medium,contentPadding = PaddingValues(12.dp,8.dp),
+private fun RowScope.Choice(title: String, on: Boolean, tap: () -> Unit) {
+    OutlinedButton(onClick = tap,modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 52.dp).semantics { stateDescription = if (on) "Selected" else "Not selected" },
+        shape = MaterialTheme.shapes.medium,contentPadding = PaddingValues(6.dp,6.dp),
         border = BorderStroke(if (on) 2.dp else 1.dp,if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
         colors = ButtonDefaults.outlinedButtonColors(containerColor = if (on) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
             contentColor = MaterialTheme.colorScheme.onSurface)) {
-        Column(Modifier.fillMaxWidth()) {
-            Text(title,fontSize = 15.sp,fontWeight = FontWeight.Bold)
-            Text(detail,fontSize = 13.sp)
-        }
+        Text(title,fontSize = 14.sp,fontWeight = FontWeight.Bold,textAlign = TextAlign.Center)
     }
 }
 
@@ -160,9 +158,16 @@ private fun ColumnScope.Request(a: AssistantController, paid: (() -> Unit) -> Un
         val waiting = a.saved.filter { it.state in setOf(JobState.PAUSED,JobState.READY,JobState.PLANNED) }
         if (waiting.isNotEmpty() && !past) TextButton(onClick = { past = true }) { Text("You have ${waiting.size} unfinished AI " + if (waiting.size == 1) "job" else "jobs") }
         Text("What do you want to do?",fontSize = 14.sp)
-        Choice("Make something new","Describe a part and its size",a.kind == JobKind.NEW) { a.kind = JobKind.NEW }
-        Choice("Change this part","Tap the part first, then describe the change",a.kind == JobKind.CHANGE) { a.kind = JobKind.CHANGE }
-        Choice("Ask a question","Your design will not change",a.kind == JobKind.ASK) { a.kind = JobKind.ASK }
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Choice("Make something new",a.kind == JobKind.NEW) { a.kind = JobKind.NEW }
+            Choice("Change this part",a.kind == JobKind.CHANGE) { a.kind = JobKind.CHANGE }
+            Choice("Ask a question",a.kind == JobKind.ASK) { a.kind = JobKind.ASK }
+        }
+        Note(when (a.kind) {
+            JobKind.NEW -> "Describe the part and its size."
+            JobKind.CHANGE -> "Tap the part first, then describe the change."
+            JobKind.ASK -> "Your design will not change."
+        })
         if (a.kind != JobKind.NEW) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(when {
