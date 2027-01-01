@@ -106,7 +106,7 @@ internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
     }
     Surface(modifier,tonalElevation = 3.dp) {
         Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-            Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),verticalAlignment = Alignment.CenterVertically) {
                 Text(when {
                     job == null -> "AI assistant"
                     a.working -> if (job.kind == JobKind.ASK) "Answering" else "Working on your part"

@@ -103,7 +103,8 @@ internal class AssistantController private constructor(private val app: Context)
     /** Saving under a new name must not change a design that a job still refers to. */
     val holdsDesign get() = currentJob != null && attached
 
-    init { Cad.editLock = { if (lock) "AI is working on this design. Stop it or wait until it finishes." else null } }
+    private val lockedText = "AI is working on this design. Stop it or wait until it finishes."
+    init { Cad.editLock = { if (lock) lockedText else null } }
 
     // ---------- start-up ----------
 
@@ -214,6 +215,7 @@ internal class AssistantController private constructor(private val app: Context)
                 request = null
                 task = null
                 lock = false
+                if (Cad.message == lockedText) Cad.message = null
                 working = false
                 stopping = false
                 if (paid) { JobService.stop(); tell() }

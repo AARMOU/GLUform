@@ -95,6 +95,7 @@ class DeviceCheck {
 
     private fun shot(name: String) {
         ui.waitForIdle()
+        Thread.sleep(900)
         val dir = File(app.getExternalFilesDir(null),"checks").apply { mkdirs() }
         picture(File(dir,"$name.jpg"))
     }
@@ -171,6 +172,7 @@ class DeviceCheck {
         ui.runOnUiThread { assistant.review() }
         until("the preview") { !assistant.working && Cad.ghost != null }
         shot("6-review")
+        assertNull("Old warnings must not stay on screen",Cad.message)
         ui.onNodeWithTag("apply").performClick()
         until("the tube") { Cad.scene.bodies.size == 1 && assistant.job == null && !assistant.working }
         shot("7-added")

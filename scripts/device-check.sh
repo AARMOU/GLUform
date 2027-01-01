@@ -19,7 +19,8 @@ for shape in unfolded:1856x2160 cover:968x2376; do
   adb shell wm size "${shape##*:}"
   adb shell wm density 420
   sleep 3
-  adb shell am force-stop $app
+  adb shell pm clear $app > /dev/null
+  adb shell pm grant $app android.permission.POST_NOTIFICATIONS
   adb shell am instrument -w -e shape "$name" -e class com.gluform.app.DeviceCheck \
     $app.test/androidx.test.runner.AndroidJUnitRunner | tee "device-results/$name.txt"
   grep -q '^OK (' "device-results/$name.txt" || failed=1
