@@ -116,14 +116,23 @@ jobs:
           import glob, xml.etree.ElementTree as ET
           reports = [ET.parse(f).getroot() for f in glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml")]
           assert reports
-          for name in ["DocumentTransferTest", "AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest", "AgentRecoveryTest", "ProviderStreamTest"]:
+          for name in ["DocumentTransferTest", "AutosavePublicationGateTest", "CameraTest", "AutosaveSnapshotStoreTest", "DiagnosticsTest", "IncomingDocumentFileTest", "TouchUiTest", "ViewportLayoutTest", "FusionInputTest", "AssistantTest", "AgentTest", "AgentRecoveryTest", "ProviderStreamTest", "JobInterruptionTest", "CostsTest"]:
               suite = next(r for r in reports if r.attrib['name'].split('.')[-1]==name)
               assert int(suite.attrib["tests"])>int(suite.attrib["skipped"])
-          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest','AgentTest','AgentRecoveryTest','ProviderStreamTest'])
+          assert not any(int(r.attrib[k]) for k in ['failures','errors','skipped'] for r in reports if r.attrib['name'].split('.')[-1] in ['FusionInputTest','AssistantTest','AgentTest','AgentRecoveryTest','ProviderStreamTest','JobInterruptionTest','CostsTest'])
           print("JVM results", {k:sum(int(r.attrib[k]) for r in reports) for k in ["tests","failures","errors","skipped"]})
           PY
           test "${{ steps.tests.outcome }}" = success
+      # The engine takes about 15 minutes to compile and rarely changes. Reuse the exact
+      # library whenever none of its source changed.
+      - name: Look for an already built ARM64 bridge
+        id: bridge
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a/libcadbridge.so
+          key: bridge-arm64-v1-solidcraft-0.40.0-ndk27.2-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/src/**', 'rust/build.rs') }}
       - name: Build the optimized Android ARM64 bridge with Fusion support
+        if: steps.bridge.outputs.cache-hit != 'true'
         working-directory: rust
         run: |
           export NDK_TOOLCHAIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -188,6 +197,21 @@ jobs:
           grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/badging"
           sha256sum "$apk"
           echo "APK_NAME=$name" >> "$GITHUB_ENV"
+      - name: Build the on-device checks
+        working-directory: android
+        env:
+          GLUFORM_KEYSTORE: ''
+        run: |
+          mkdir -p ../device
+          gradle --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+          cp app/build/outputs/apk/debug/app-debug.apk ../device/app.apk
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk ../device/test.apk
+      - name: Pass the on-device checks to the emulator job
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-check-input
+          path: device
+          retention-days: 2
       - name: Remove the signing key from the runner
         if: always()
         run: rm -f "$RUNNER_TEMP/gluform-signing.p12"
@@ -205,3 +229,40 @@ jobs:
           path: ${{ runner.temp }}/GLUform-Guitar-Demo.sc
           if-no-files-found: error
           retention-days: 14
+
+  device:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out GLUform
+        uses: actions/checkout@v4
+      - name: Get the app and its checks
+        uses: actions/download-artifact@v4
+        with:
+          name: device-check-input
+          path: device
+      - name: Allow hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Use the app on an emulated Fold
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          force-avd-creation: true
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          script: bash scripts/device-check.sh
+      - name: Keep screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-check-results
+          path: device-results
+          retention-days: 7

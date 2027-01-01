@@ -40,8 +40,11 @@ internal data class Exchange(val prompt: String, val answer: String)
 internal class Reply(val answer: String, val edits: JSONObject? = null, val lookup: JSONObject? = null,
                      val extraLookups: List<JSONObject> = emptyList())
 internal class RequestFailure(val display: String, val repair: String? = null, val shorter: Boolean = false,
-                              val truncated: Boolean = false)
-    : IOException(display)
+                              val truncated: Boolean = false, val kind: Kind = Kind.OTHER, val waitMs: Long? = null)
+    : IOException(display) {
+    /** DROPPED may already be billed. UNSENT never left the phone. BUSY is a temporary refusal. */
+    enum class Kind { OTHER, DROPPED, UNSENT, BUSY }
+}
 
 /** No token, local storage path, body name, engine log or raw CAD file goes in the prompt. */
 internal object ModelApi {
@@ -62,8 +65,8 @@ internal object ModelApi {
 
     fun request(provider: Provider, history: List<Exchange>, prompt: String, context: JSONObject,
                 images: List<String>, readOnly: Boolean, book: CommandBook = CommandBook.EMPTY,
-                canLookUp: Boolean = false): JSONObject {
-        require(prompt.isNotBlank() && prompt.length <= 6000 && images.size <= 2)
+                canLookUp: Boolean = false, planning: Boolean = false): JSONObject {
+        require(prompt.isNotBlank() && prompt.length <= 24000 && images.size <= 2)
         val style = provider.format
         val body = JSONObject().put("model", provider.model)
         val staged = !readOnly && context.has("stage_limit")
@@ -86,7 +89,8 @@ internal object ModelApi {
             messages.put(role("assistant", turn.answer.take(3000)))
         }
         val overall = "Overall design request\n$prompt"
-        val checkpoint = if (!staged) "" else buildString {
+        // A plan shares the job's tools and system text, so the build can reuse the cached copy.
+        val checkpoint = if (!staged) "" else if (planning) "Current context (mm)\n$context\n${PlanText.INSTRUCTIONS}" else buildString {
             append("Current checkpoint (mm)\n$context")
             append("\n\nThis reply only: at most $limit new CAD steps. Start at step ${context.optJSONObject("draft")?.optInt("next_step") ?: 1}.")
             if (limit<=2) append(" Use one short tool call without text. A single curve or sketch command is enough. The sketch can stay open.")
@@ -272,13 +276,17 @@ internal object ModelApi {
 internal class ModelCall(
     private val report: (String,String) -> Unit = {_,_ ->},
     private val progress: (String) -> Unit = {},
+    /** Called once for every request that may be billed, including interrupted ones. */
+    private val used: (Usage) -> Unit = {},
     private val idleMs: Int = 120_000,
     private val totalMs: Long = CALL_MS,
-    private val open: (URI) -> HttpURLConnection = { it.toURL().openConnection() as HttpsURLConnection }
+    private val open: (URI) -> HttpURLConnection = connect
 ) {
     companion object {
         /** A healthy stream may run this long. Silence is limited separately by idleMs. */
         const val CALL_MS = 600_000L
+        /** HTTPS only. On-device tests replace this with a local stand-in for the provider. */
+        internal var connect: (URI) -> HttpURLConnection = { it.toURL().openConnection() as HttpsURLConnection }
     }
     private val active = AtomicReference<HttpURLConnection?>(null)
     private val stopped = AtomicBoolean(false)
@@ -330,9 +338,9 @@ internal class ModelCall(
         }
     }
 
-    private fun fail(kind: String, message: String): Nothing {
+    private fun fail(kind: String, message: String, retry: RequestFailure.Kind = RequestFailure.Kind.OTHER, waitMs: Long? = null): Nothing {
         failure = kind
-        throw RequestFailure(if (stopped.get()) "Stopped." else message)
+        throw if (stopped.get()) RequestFailure("Stopped.") else RequestFailure(message,kind=retry,waitMs=waitMs)
     }
 
     private fun malformed(): Nothing = throw RequestFailure("Could not read the provider’s tool arguments. No changes applied.",
@@ -344,11 +352,20 @@ internal class ModelCall(
         failure = ""
         http = 0
         var replying = false
+        var sent = false
+        var counted = false
+        var stream: ReplyStream? = null
+        fun count(usage: Usage?) {
+            if (counted) return
+            counted = true
+            used(usage ?: Usage.unseen(bytes.size))
+        }
+        val dropped = RequestFailure.Kind.DROPPED
         val began = System.nanoTime()
         fun check() {
             if (stopped.get()) fail("stopped","Stopped.")
             if (System.nanoTime() - began > totalMs * 1_000_000)
-                fail("timeout","Provider timed out before finishing its reply. No automatic retry. Nothing applied.")
+                fail("timeout","Provider timed out before finishing its reply.",dropped)
         }
         val c = open(provider.uri)
         active.set(c)
@@ -374,54 +391,64 @@ internal class ModelCall(
                 c.setRequestProperty("Authorization", "Bearer ${provider.secret}")
             }
             check()
-            c.outputStream.use { it.write(bytes) }
+            c.outputStream.use { sent = true; it.write(bytes) }
             http = c.responseCode
             if (http !in 200..299) {
                 val body = runCatching { JSONObject(text(c.errorStream,65536,::check)) }.getOrNull()
                 check()
                 report("ai.provider.error","http=$http type=${ProviderErrors.label(body)}")
-                fail("http",ProviderErrors.explain(http,body,provider.secret,c.getHeaderField("retry-after")))
+                // An error status carries no reply, so there is nothing to count.
+                counted = true
+                val after = c.getHeaderField("retry-after")
+                fail("http",ProviderErrors.explain(http,body,provider.secret,after),
+                    if (ProviderErrors.temporary(http,body)) RequestFailure.Kind.BUSY else RequestFailure.Kind.OTHER,
+                    after?.trim()?.toLongOrNull()?.takeIf { it in 1..600 }?.times(1000))
             }
             c.inputStream.use { source ->
                 // A host that ignores the stream flag still sends one plain JSON reply.
                 if (c.contentType?.startsWith("text/event-stream",true) != true) {
                     val body = text(source,ReplyStream.LIMIT,::check)
-                    return try { JSONObject(body) } catch (_: org.json.JSONException) { malformed() }
+                    return try { JSONObject(body).also { count(Usage.of(provider.format,it.optJSONObject("usage"))) } } catch (_: org.json.JSONException) { malformed() }
                 }
-                val stream = ReplyStream(provider.format)
+                val live = ReplyStream(provider.format)
+                stream = live
                 var shown = 0L
-                ReplyStream.read(source,stream) {
+                ReplyStream.read(source,live) {
                     replying = true
                     check()
                     val now = System.nanoTime()
                     if (now - shown > 500_000_000L) {
                         shown = now
-                        progress(if (stream.written == 0) "thinking" else "writing · ${stream.written} characters")
+                        progress(if (live.written == 0) "thinking" else "writing")
                     }
                 }
                 check()
-                if (!stream.end()) fail("dropped","The connection dropped before the reply finished. No automatic retry. Nothing applied.")
-                return try { stream.result() } catch (_: org.json.JSONException) { malformed() }
+                if (!live.end()) fail("dropped","The connection dropped before the reply finished.",dropped)
+                count(Usage.of(provider.format,live.counts()))
+                return try { live.result() } catch (_: org.json.JSONException) { malformed() }
             }
         } catch (e: RequestFailure) {
             throw e
         } catch (e: StreamError) {
             report("ai.provider.error","http=$http type=${ProviderErrors.label(e.payload)}")
             // The status was already 200, so only the error's own type is meaningful.
-            fail("stream",ProviderErrors.explain(0,e.payload,provider.secret))
+            fail("stream",ProviderErrors.explain(0,e.payload,provider.secret),
+                if (ProviderErrors.temporary(0,e.payload)) dropped else RequestFailure.Kind.OTHER)
         } catch (_: SocketTimeoutException) {
-            fail("timeout","Provider timed out. No automatic retry. Nothing applied.")
+            fail("timeout","Provider timed out.",if (sent) dropped else RequestFailure.Kind.UNSENT)
         } catch (_: SSLException) {
             fail("tls","Could not verify the HTTPS connection.")
         } catch (_: IOException) {
             fail(if (replying) "dropped" else "transport",
-                if (replying) "The connection dropped before the reply finished. No automatic retry. Nothing applied."
-                else "Could not reach the provider. Check your connection and URL.")
+                if (replying) "The connection dropped before the reply finished."
+                else "Could not reach the provider. Check your connection and URL.",
+                if (sent) dropped else RequestFailure.Kind.UNSENT)
         } catch (_: org.json.JSONException) {
             fail("parse","The provider sent a stream this app could not read. Check the API format. Nothing applied.")
         } catch (_: NoSuchElementException) {
             fail("parse","The provider sent a stream this app could not read. Check the API format. Nothing applied.")
         } finally {
+            if (sent) count(stream?.partial(bytes.size))
             active.compareAndSet(c, null)
             c.disconnect()
         }

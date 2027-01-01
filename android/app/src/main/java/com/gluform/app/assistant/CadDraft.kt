@@ -25,12 +25,42 @@ internal class CadDraft {
     val count get() = stages.size
     val size get() = steps.length()
     val last get() = checked
+    val notes get() = stages.map { it.note }
     val inSketch get() = facts.optBoolean("sketch_open")
     val ready get() = checked != null && !inSketch && !needsRepair
     val progress get() = "$count checked " + (if (count==1) "stage" else "stages") +
         " · $size " + (if (size==1) "step" else "steps")
     val localReview get() = checked?.takeUnless { inSketch }?.let {
         it.copy(effect = "Partial draft · only the checked steps below will be applied. Verify the result.\n" + it.effect)
+    }
+
+    private fun stagesJson(list: List<Stage>) = JSONArray(list.map { JSONObject().put("end",it.end).put("note",it.note) })
+
+    /** Checked steps, plus a received stage that still needs its local check. */
+    fun snapshot(): JSONObject = JSONObject().put("steps",JSONArray(steps.toString())).put("stages",stagesJson(stages))
+        .put("limit",limit).put("repair",needsRepair).also { o ->
+            interrupted?.let { o.put("received",JSONObject().put("steps",JSONObject(it.plan.payload).getJSONArray("steps")).put("stages",stagesJson(it.stages))) }
+        }
+
+    /** Rebuilds a saved draft by checking it again on this phone. Never contacts the model. */
+    suspend fun restore(saved: JSONObject, info: RequestContext, book: CommandBook, context: JSONObject,
+                        valid: () -> Boolean, native: suspend (String, String) -> JSONObject): Boolean {
+        check(size == 0 && interrupted == null)
+        suspend fun part(o: JSONObject): Boolean {
+            val notes = o.getJSONArray("stages").let { a -> (0 until a.length()).map { a.getJSONObject(it) } }.map { Stage(it.getInt("end"),it.optString("note")) }
+            interrupted = Candidate(CadTools.validate(JSONObject().put("steps",o.getJSONArray("steps")),info,book),notes,true)
+            return retryCheck(context,valid,native)
+        }
+        if (saved.getJSONArray("steps").length() > 0) {
+            // The first check clears these, but they still describe what comes next.
+            val kept = listOf("retry","requested_references").mapNotNull { k -> context.opt(k)?.let { k to it } }
+            if (!part(saved)) return false
+            kept.forEach { (k,v) -> context.put(k,v) }
+            needsRepair = saved.optBoolean("repair")
+        }
+        limit = saved.optInt("limit",CommandBook.STAGE_LIMIT).coerceIn(1,CommandBook.STAGE_LIMIT)
+        saved.optJSONObject("received")?.let { part(it) }
+        return true
     }
 
     suspend fun trial(candidate: Candidate, run: suspend (Proposal) -> JSONObject): JSONObject {
@@ -72,6 +102,8 @@ internal class CadDraft {
     }
 
     fun failed() { needsRepair = true }
+    /** Bigger stages again after one that worked. */
+    fun grow() { limit = minOf(CommandBook.STAGE_LIMIT,limit*2) }
     fun shorten() { limit = if (limit>2) 2 else 1 }
 
     fun forProvider(): JSONObject {

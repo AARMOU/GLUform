@@ -35,7 +35,6 @@ internal class CommandBook(commands: List<JSONObject>, ids: JSONArray) {
         const val STAGE_LIMIT = 8
         const val SINGLE_LIMIT = 48
         const val PICKS = 32
-        const val MAX_CALLS = 12
 
         fun lookupTool() = JSONObject().put("name", LOOKUP)
             .put("description", "Look up up to ten command IDs at once and optionally measure a target or list faces or edges. For a checked draft use body_ref from draft.facts.bodies instead of target. No changes. Page geometry using offset 0,24,48 etc. Omit target and geometry for documentation only.")
@@ -60,7 +59,7 @@ internal class CommandBook(commands: List<JSONObject>, ids: JSONArray) {
             - revise replaces just the last successful stage. Earlier stages are retained. restart replaces the WHOLE draft. Failed trials were discarded so retry them with the original mode.
             - finish with steps [] only after checking the resulting draft matches the request. Include a short plain text summary with assumptions. No further changes. Never finish with an open sketch or a failed stage.
             draft.facts is the latest measured state. Use draft.next_step and global step numbers across stages. draft.program contains already accepted steps or a compact index. The selected points and mesh sizes outside draft are from the initial design. Avoid duplicate features. Recheck positions, wall thickness, dimensions and volumes. Correct problems before finish. Use lookup_cad with body_ref to inspect new or edited geometry if available.
-            When the budget gets low, stop at a useful checkpoint. A text-only question pauses the draft if a critical dimension is missing. For concept requests make reasonable provisional choices and disclose them. Never assert a manufacturing fit without the hardware dimensions.
+            A text-only question pauses the draft if a critical dimension is missing. For concept requests make reasonable provisional choices and disclose them. Never assert a manufacturing fit without the hardware dimensions.
             For curved closed outlines on XY use sketch.create, sketch.spline.fit_point with periodic=true and points as ordered distinct [x,y] samples (no repeated last point), sketch.finish and solid.extrude. A solid.box with center [x,y,z], length, width, height, operation cut and targets ["@step.4.created_bodies.0"] can cut a rectangular pocket. For a guitar use 25.4 mm per inch. Scale length is nut to nominal saddle, not the length of the body.
         """
 

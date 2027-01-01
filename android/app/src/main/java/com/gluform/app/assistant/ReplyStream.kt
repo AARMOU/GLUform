@@ -117,6 +117,14 @@ internal class ReplyStream(private val format: Protocol) {
         if (!choice.isNull("finish_reason")) stop = choice.optString("finish_reason")
     }
 
+    fun counts(): JSONObject = whole?.optJSONObject("usage") ?: usage
+
+    /** Best count for a reply that never finished. Thinking is not visible, so this can be low. */
+    fun partial(requestBytes: Int): Usage {
+        val seen = Usage.of(format,counts()) ?: return Usage.unseen(requestBytes,written)
+        return seen.copy(output = maxOf(seen.output,written/4L),exact = false)
+    }
+
     /** Some compatible hosts close a Chat Completions stream without [DONE]. The finish
      * reason still proves that the provider completed the reply. */
     fun end(): Boolean {

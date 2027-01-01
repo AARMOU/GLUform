@@ -19,6 +19,14 @@ internal object ProviderErrors {
 
     fun label(body: JSONObject?) = codes(body).firstOrNull { it in known } ?: "other"
 
+    /** Worth trying again without the owner. A spend limit or empty balance is not. */
+    fun temporary(status: Int, body: JSONObject?): Boolean {
+        val codes = codes(body)
+        if (codes.any { it in setOf("enforced_spend_limit_reached","insufficient_quota","billing_error") }) return false
+        return status in setOf(408,429,500,502,503,504,529) ||
+            codes.any { it in setOf("overloaded_error","api_error","timeout_error","rate_limit_error","server_error","rate_limit_exceeded") }
+    }
+
     /** One short line. Removes the key if a host echoes it, plus control characters. */
     fun quote(body: JSONObject?, secret: String): String {
         val raw = detail(body)?.opt("message") as? String ?: body?.opt("error") as? String ?: return ""

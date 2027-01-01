@@ -16,6 +16,8 @@ import java.io.File
 class MainActivity : ComponentActivity(), FileOps {
     private var pending: PickerJob? = null
     private var saveUri: Uri? = null
+    /** The design [saveUri] belongs to. Save must never overwrite a different design's file. */
+    private var saveUid = -1L
     private val prefs by lazy { getSharedPreferences("gluform", MODE_PRIVATE) }
 
     private val opener = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u -> picked(u) }
@@ -38,6 +40,7 @@ class MainActivity : ComponentActivity(), FileOps {
             if (incoming != null) openUri(incoming, insert = false)
             else restoreAutosave()
         }
+        com.gluform.app.assistant.AssistantController.get(this).also { it.load(); if (intent?.getBooleanExtra("assistant", false) == true) it.show() }
         setContent { App(this) }
     }
 
@@ -50,6 +53,7 @@ class MainActivity : ComponentActivity(), FileOps {
     override fun onNewIntent(intent: Intent) {
         Diagnostics.event("activity.newIntent", "action=" + intent.action)
         super.onNewIntent(intent)
+        if (intent.getBooleanExtra("assistant", false)) com.gluform.app.assistant.AssistantController.get(this).show()
         if (intent.action == Intent.ACTION_VIEW) intent.data?.let { openUri(it, insert = false) }
     }
 
@@ -91,7 +95,7 @@ class MainActivity : ComponentActivity(), FileOps {
                 // section. A newer manual Open cannot interleave between them.
                 // Keep Cad.fit() and all native calls outside the gate monitor.
                 manualOpenGate.publishIfCurrent(recoveryGateGeneration) {
-                    saveUri = prefs.getString("saveUri", null)?.let(Uri::parse)
+                    saveUri = prefs.getString("saveUri", null)?.let(Uri::parse); saveUid = Cad.design.uid
                     // A successful native reopen, not merely nonzero bytes, selects the backup.
                     if (prefs.getString("autosave", null) != file.absolutePath &&
                         !prefs.edit().putString("autosave", file.absolutePath).commit()
@@ -165,6 +169,7 @@ class MainActivity : ComponentActivity(), FileOps {
     }
 
     private fun openUri(u: Uri, insert: Boolean) {
+        if (Cad.locked()) return
         val n = name(u)
         val ext = n.substringAfterLast('.', "").lowercase()
         if (ext == "f3z") {
@@ -234,6 +239,7 @@ class MainActivity : ComponentActivity(), FileOps {
                     if (!insert) {
                         if (fusion) Cad.markImported() else Cad.markSaved()
                         saveUri = if (ext == "sc" || ext == "solidcraft") u.also { runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } } else null
+                        saveUid = Cad.design.uid
                         prefs.edit().putString("saveUri", saveUri?.toString()).apply()
                     }
                     if (fusion) {
@@ -278,7 +284,7 @@ class MainActivity : ComponentActivity(), FileOps {
     private fun writeDesign(to: Uri, backup: File?) {
         fun finish(file: File) = deliver(file, to, "Saved", created = backup != null) { ok ->
             if (ok) {
-                saveUri = to
+                saveUri = to; saveUid = Cad.design.uid
                 prefs.edit().putString("saveUri", to.toString()).apply()
                 Cad.markSaved()
             }
@@ -286,6 +292,12 @@ class MainActivity : ComponentActivity(), FileOps {
         }
         val file = File(filesDir, "work/${name(to).removeSuffix(".sc")}.sc")
         file.parentFile?.mkdirs()
+        // Save As renames the open design, which would detach a paid job from it. This writes
+        // the same file from a copy and leaves the open design alone.
+        if (com.gluform.app.assistant.AssistantController.get(this).holdsDesign) {
+            Cad.saveRecovery(file) { ok -> if (ok && file.length() > 0L) finish(file) else if (backup != null) finish(backup) else Cad.message = "Could not save. Your design is still open." }
+            return
+        }
         Cad.exec("file.save_as", JSONObject().put("overwrite", true).put("path", file.absolutePath)) { r ->
             if (r != null) finish(file)
             else if (backup != null) finish(backup)
@@ -354,7 +366,7 @@ class MainActivity : ComponentActivity(), FileOps {
 
     override fun save() {
         val u = saveUri
-        if (u == null) saveAs() else writeDesign(u, null)
+        if (u == null || saveUid != Cad.design.uid) saveAs() else writeDesign(u, null)
     }
 
     // The file is written locally before the picker opens. A design that cannot be saved is

@@ -88,7 +88,9 @@ internal class CadWorker(
         val phone by lazy {
             CadWorker(Executors.newSingleThreadExecutor { r -> Thread(null,r,"ai-cad",64L shl 20) },
                 { id,cmd,payload -> Native.assistantWork(id,cmd,payload) },
-                { id -> Native.cancelAssistant(id) }, Diagnostics::event)
+                { id -> Native.cancelAssistant(id) }, Diagnostics::event,
+                // A 26-step part has needed 60 seconds. Waiting is free, losing the step is not.
+                300_000L)
         }
     }
 }

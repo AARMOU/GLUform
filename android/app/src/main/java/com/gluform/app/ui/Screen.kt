@@ -94,7 +94,8 @@ fun App(files: FileOps) {
     )
     MaterialTheme(colorScheme = scheme) {
         val assistant = rememberAssistant()
-        Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
+            // Measured without the keyboard, so typing never changes which layout is used.
             BoxWithConstraints {
                 val compact = ViewportLayout.useCompactLayout(maxWidth.value)
                 LaunchedEffect(compact) { Diagnostics.event("ui.layout", "compact=" + compact + " availableDp=" + maxWidth.value) }
@@ -103,10 +104,12 @@ fun App(files: FileOps) {
                     Diagnostics.event("ui.inspector.auto", "expanded=" + Ui.inspectorExpanded + " activeSketch=" + (Cad.sketch?.id ?: -1) + " form=" + (Cad.form != null))
                 }
                 val chat = assistant.visible
-                val beside = maxWidth >= 840.dp || (maxWidth >= 680.dp && maxHeight < 530.dp)
+                val beside = ViewportLayout.assistantBeside(maxWidth.value, maxHeight.value)
+                // One panel that moves between places keeps its state when the phone is folded.
+                val panel = remember(assistant) { movableContentOf<Modifier> { AssistantPanel(assistant, it) } }
                 val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
                 val short = maxHeight < 460.dp || typing
-                Column(Modifier.fillMaxSize().then(if (chat) Modifier.imePadding() else Modifier)) {
+                Column(Modifier.fillMaxSize().imePadding()) {
                     TopBar(files, compact, assistant)
                     if (!chat) Ribbon()
                     Row(Modifier.weight(1f)) {
@@ -120,9 +123,9 @@ fun App(files: FileOps) {
                                 )
                                 if (!chat && compact) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) { CompactInspector() }
                             }
-                            if (chat && !beside) AssistantPanel(assistant, Modifier.fillMaxWidth().fillMaxHeight(if (short) 0.88f else 0.57f))
+                            if (chat && !beside) panel(Modifier.fillMaxWidth().fillMaxHeight(if (short) 0.88f else 0.6f))
                         }
-                        if (chat && beside) AssistantPanel(assistant, Modifier.width(380.dp).fillMaxHeight())
+                        if (chat && beside) panel(Modifier.width(380.dp).fillMaxHeight())
                         if (!chat && !compact) RightPanel(Modifier.width(ViewportLayout.RIGHT_PANEL_WIDTH_DP.dp).fillMaxHeight())
                     }
                     if (!chat) Timeline()
@@ -146,8 +149,8 @@ private fun TopBar(files: FileOps, compact: Boolean, assistant: AssistantControl
             }) {
                 Text(when {
                     assistant.visible -> "Hide AI"
-                    assistant.pending != null -> "AI • Review"
                     assistant.working -> "AI …"
+                    assistant.pending != null -> "AI • Ready"
                     else -> "AI"
                 })
             }
@@ -335,6 +338,7 @@ private fun Viewport() {
         // status and hints
         Column(Modifier.align(Alignment.TopStart).padding(10.dp)) {
             val sk = Cad.sketch
+            if (Cad.ghost != null) Pill("Preview only · not in your design yet", MaterialTheme.colorScheme.primaryContainer)
             Cad.importStage?.let { Pill(it, MaterialTheme.colorScheme.primaryContainer) }
             if (sk != null) {
                 val full = sk.dof == 0

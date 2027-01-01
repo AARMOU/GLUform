@@ -1,136 +1,156 @@
 package com.gluform.app.assistant
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.gluform.app.Cad
 import com.gluform.app.Diagnostics
-import com.gluform.app.engine.Scene
+import com.gluform.app.DocumentTransfer
+import java.io.File
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import org.json.JSONObject
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
-import java.io.File
+import org.json.JSONObject
 
-internal data class ChatEntry(val question: String, val answer: String, val result: String = "",
-                              val usedImage: Boolean = false, val outcome: String = "", val calls: Int = 1)
-
-/** Main-thread state. Each document and provider gets its own ephemeral conversation. */
-internal class AssistantController(context: Context, private val scope: CoroutineScope) {
-    private class Session(
-        val info: RequestContext, val question: String, val context: JSONObject,
-        val pictures: List<String>, val past: List<Exchange>, val model: CadDraft = CadDraft()
-    ) {
-        var copy: OfflineDrafts.Copy? = null
-        var copyFailed = false
-        var logged = false
-        var attempts = 0
+/**
+ * Main-thread state for the assistant. One per process, not per screen, so a paid job does not
+ * depend on the activity staying alive. Jobs themselves live in [JobStore].
+ */
+internal class AssistantController private constructor(private val app: Context) {
+    companion object {
+        @SuppressLint("StaticFieldLeak") private var only: AssistantController? = null
+        fun get(context: Context) = only ?: AssistantController(context.applicationContext).also { only = it }
     }
-    private var active: Session? = null
-    private var checkpoint by mutableStateOf<Session?>(null)
-    val paused get() = checkpoint != null
-    val previewPlan get() = pending ?: checkpoint?.model?.let { if (it.inSketch) null else it.last }
-    val resumeLabel get() = checkpoint?.let {
-        when {
-            it.info.stamp != Cad.design -> "Design changed. Use the separate .sc copy if available."
-            !current(it.info) -> "Restore the original picks to continue or save a copy."
-            else -> it.model.progress + (if (it.model.inSketch) " · sketch open" else "")
-        }
-    }.orEmpty()
-    var resumeAuto by mutableStateOf(false)
-    val requestBudget get() = if (allowFollowups && !readOnly && (!paused || resumeAuto)) CommandBook.MAX_CALLS else 1
-    val retryAvailable get() = checkpoint?.model?.interrupted != null
-    val openSketch get() = checkpoint?.model?.inSketch == true
-    val canRetry get() = !working && canUseDesign && checkpoint?.let { current(it.info) } == true
-    val partialReview get() = paused && pending != null
-    val copyFailed get() = checkpoint?.copyFailed == true
-
-    private val app = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val storage = ProviderStore(app)
-    private val copies = OfflineDrafts(File(app.noBackupFilesDir,"checked-draft-v1"))
-    private var reviewCopy: OfflineDrafts.Copy? = null
-    var offlineCopy by mutableStateOf<OfflineDrafts.Copy?>(null)
-        private set
-    val thisDraftCopy get() = offlineCopy != null && (checkpoint?.copy == offlineCopy || reviewCopy == offlineCopy)
+    private val store = JobStore(File(app.noBackupFilesDir,"ai-jobs-v1"))
+    private val ledger = Ledger(File(app.noBackupFilesDir,"ai-usage-v1.jsonl"))
+    private val prefs = app.getSharedPreferences("gluform-assistant",Context.MODE_PRIVATE)
+    /** Jobs whose draft is still in memory and matches the open design. */
+    private val live = HashMap<String,Job>()
     private var loaded = false
-    private var uid by mutableStateOf(-1L)
-    private var serial = 0L
     private var request: ModelCall? = null
-    private var job: Job? = null
-    private var photo by mutableStateOf<String?>(null)
+    private var task: kotlinx.coroutines.Job? = null
+    private var lock = false
     private var undoAt by mutableStateOf<DesignStamp?>(null)
-    val canUndo get() = !paused && undoAt == Cad.design && Cad.canUndo && Cad.busy == 0 && !working && pending == null
-    val hasPhoto get() = photo != null
-    var provider by mutableStateOf<Provider?>(null)
-        private set
-    var remembered by mutableStateOf(false)
-        private set
+
+    // Settings
+    var provider by mutableStateOf<Provider?>(null); private set
+    var remembered by mutableStateOf(false); private set
     var visible by mutableStateOf(false)
     var setup by mutableStateOf(false)
-    var settingsBusy by mutableStateOf(false)
-        private set
+    var settingsBusy by mutableStateOf(false); private set
     var settingsError by mutableStateOf("")
     var settingsNote by mutableStateOf("")
+
+    // New request
+    var kind by mutableStateOf(JobKind.NEW)
     var draft by mutableStateOf("")
-    var shareSummary by mutableStateOf(false)
+    var reply by mutableStateOf("")
+    var planFirst by mutableStateOf(true)
     var shareSelection by mutableStateOf(true)
+    var shareSummary by mutableStateOf(false)
     var shareView by mutableStateOf(false)
-    var readOnly by mutableStateOf(false)
-    var allowFollowups by mutableStateOf(true)
-    val automatic get() = shareSelection && Cad.selection.isEmpty() && Cad.scene.bodies.size == 1
     var historyEnabled by mutableStateOf(true)
-    var status by mutableStateOf("")
-        private set
-    var working by mutableStateOf(false)
-        private set
-    var pending by mutableStateOf<Proposal?>(null)
-        private set
-    var preview by mutableStateOf<Scene?>(null)
-    val entries = mutableStateListOf<ChatEntry>()
-    val canStop get() = working && job != null
-    val designBlocker get() = when {
-        uid < 0L || uid != Cad.design.uid -> "The design is opening."
-        Cad.busy > 0 -> "CAD is busy. Review and Continue unlock when it finishes."
+    private var photo by mutableStateOf<String?>(null)
+    val hasPhoto get() = photo != null
+
+    // Current job
+    private var currentJob by mutableStateOf<Job?>(null)
+    private var version by mutableStateOf(0)
+    /** Reading this also subscribes the screen to changes inside the job. */
+    val job: Job? get() { revision; return currentJob }
+    /** Screens read this, because a job object stays the same while its contents change. */
+    val revision get() = version
+    var saved by mutableStateOf<List<Job>>(emptyList()); private set
+    var status by mutableStateOf(""); private set
+    var working by mutableStateOf(false); private set
+    var stopping by mutableStateOf(false); private set
+    var pending by mutableStateOf<Proposal?>(null); private set
+    var month by mutableStateOf<Ledger.Totals?>(null); private set
+    var allTime by mutableStateOf<Ledger.Totals?>(null); private set
+
+    val canUndo get() = undoAt != null && undoAt == Cad.design && Cad.canUndo && Cad.busy == 0 && !working && pending == null
+    private val price get() = provider?.let { Prices.of(it.uri.host,it.model) }
+    val askEstimate get() = Estimator.single(price)
+    val planEstimate get() = Estimator.plan(price)
+    val automatic get() = shareSelection && Cad.selection.isEmpty() && Cad.scene.bodies.size == 1
+    /** A bigger part gets a short paid plan. A small change gets a free estimate. */
+    val needsPlan get() = planFirst && kind != JobKind.ASK && (kind == JobKind.NEW || hasPhoto || draft.trim().length > 220)
+    val blocker get() = when {
+        Cad.design.uid < 0L -> "The design is opening."
+        Cad.busy > 0 -> "GLUform is busy. Wait a moment."
         Cad.sketch != null || Cad.form != null -> "Hide AI and close the open tool first."
         else -> null
     }
-    val canUseDesign get() = designBlocker == null
-    val canSend get() = provider != null && !settingsBusy && !working && pending == null &&
-        !retryAvailable && (checkpoint?.let { current(it.info) } ?: draft.isNotBlank()) && canUseDesign &&
-        (!shareSelection || Cad.selection.size <= CommandBook.PICKS)
+    val canStart get() = provider != null && !settingsBusy && !working && currentJob == null && draft.isNotBlank() && blocker == null &&
+        Cad.selection.size <= CommandBook.PICKS
+    /** The draft belongs to the design on screen. */
+    val attached get() = job?.let { it.saved == null && it.info.stamp == Cad.design } == true
+    /** Saving under a new name must not change a design that a job still refers to. */
+    val holdsDesign get() = currentJob != null && attached
 
-    fun show() {
-        visible = true
-        designChanged(Cad.design.uid)
+    init { Cad.editLock = { if (lock) "AI is working on this design. Stop it or wait until it finishes." else null } }
+
+    // ---------- start-up ----------
+
+    /** Safe to call more than once. Counts calls that were out when the app last died. */
+    fun load() {
         if (loaded) return
         loaded = true
         settingsBusy = true
         scope.launch {
             try {
-                offlineCopy = withContext(Dispatchers.IO) {
-                    if (!CadWorker.phone.occupied) copies.cleanInterruptedWrites()
-                    copies.latest()
+                withContext(Dispatchers.IO) {
+                    for (j in store.list()) {
+                        if (j.calling != null) runner(j,null).settle(j)
+                        if (j.state == JobState.RUNNING || j.state == JobState.PLANNING) {
+                            j.state = JobState.PAUSED
+                            j.message = "GLUform was closed while this was running. Your checked work is saved."
+                            store.save(j)
+                        }
+                        store.copies(j).cleanInterruptedWrites()
+                    }
+                    store.prune()
                 }
+                refresh()
                 provider = withContext(Dispatchers.IO) { storage.read() }
                 remembered = provider != null
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                settingsError = "The saved connection could not be unlocked. Forget it or enter a key again."
-            } finally {
+            catch (_: Exception) { settingsError = "The saved connection could not be unlocked. Forget it or enter a key again." }
+            finally {
                 settingsBusy = false
-                if (provider == null && visible && offlineCopy == null) setup = true
+                if (provider == null && visible) setup = true
             }
         }
+    }
+
+    fun show() {
+        visible = true
+        if (currentJob == null) kind = if (Cad.scene.bodies.isEmpty()) JobKind.NEW else JobKind.CHANGE
+        load()
+        if (loaded && !settingsBusy && provider == null) setup = true
+    }
+
+    private suspend fun refresh() {
+        val (jobs,totals) = withContext(Dispatchers.IO) { store.list() to (ledger.month() to ledger.totals()) }
+        saved = jobs
+        month = totals.first
+        allTime = totals.second
+        version++
     }
 
     fun configure(config: Provider?, remember: Boolean) {
@@ -140,11 +160,10 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { storage.save(if (remember) config else null) }
-                clear()
                 provider = config
                 remembered = config != null && remember
                 setup = false
-                status = if (config == null) "Connection removed." else "Ready. Sending a message contacts this provider."
+                status = if (config == null) "Connection removed." else ""
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { settingsError = "Could not update secure storage. Your connection was not changed." }
             finally { settingsBusy = false }
@@ -159,48 +178,179 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         settingsNote = "Testing…"
         scope.launch {
             try {
-                val call = ModelCall(Diagnostics::event,idleMs = 45_000,totalMs = 90_000)
+                val cost = Prices.of(config.uri.host,config.model)
+                val call = ModelCall(Diagnostics::event,used = { ledger.call("test",config.model,it,cost) },idleMs = 45_000,totalMs = 90_000)
                 withContext(Dispatchers.IO) { call.test(config) }
-                settingsNote = "Connected. The key, model, output limit and tool support work. Tap Use provider."
+                settingsNote = "Connected. Your key and model work. Tap Use provider."
             } catch (e: CancellationException) { throw e }
             catch (e: RequestFailure) { settingsNote = ""; settingsError = e.display }
             catch (_: Exception) { settingsNote = ""; settingsError = "The test could not run." }
-            finally { settingsBusy = false }
+            finally { settingsBusy = false; refresh() }
         }
     }
 
-    fun designChanged(next: Long) {
-        if (uid == next) return
-        clear()
-        uid = next
+    // ---------- running ----------
+
+    private fun say(line: String) {
+        status = line
+        currentJob?.takeIf { lock }?.let { JobService.update(app,listOf(line,it.spend.label()).joinToString(" · ")) }
     }
 
-    fun clear() {
-        stop()
-        checkpoint = null
-        resumeAuto = false
-        reviewCopy = null
-        entries.clear()
-        draft = ""
-        status = ""
-        shareView = false
-        shareSummary = false
-        photo = null
-        pending = null
-        preview = null
+    /** One task at a time. [paid] work also holds the design and the foreground service. */
+    private fun run(paid: Boolean, line: String, block: suspend () -> Unit) {
+        if (working) return
+        working = true
+        stopping = false
+        lock = true
+        status = line
+        if (paid) JobService.start(app,line)
+        task = scope.launch {
+            try { block() } catch (e: CancellationException) { status = "Stopped. Your checked work is saved."; throw e }
+            catch (e: RequestFailure) { status = e.display }
+            catch (e: Exception) {
+                Diagnostics.event("ai.error","kind=${e.javaClass.simpleName}")
+                status = "Something went wrong. Anything already checked is saved."
+            } finally {
+                request = null
+                task = null
+                lock = false
+                working = false
+                stopping = false
+                if (paid) { JobService.stop(); tell() }
+                version++
+                scope.launch { refresh() }
+            }
+        }
+    }
+
+    /** Only when the owner is somewhere else. */
+    private fun tell() {
+        val j = currentJob ?: return
+        if (Cad.foreground) return
+        val cost = j.spend.label()
+        when (j.state) {
+            JobState.PLANNED -> JobService.result(app,"Your plan and price are ready",j.estimate?.label().orEmpty())
+            JobState.READY -> JobService.result(app,"Your part is ready to review","Nothing is added until you approve it. $cost")
+            JobState.ANSWERED -> JobService.result(app,"Your answer is ready",j.title)
+            JobState.PAUSED -> JobService.result(app,"Your AI job is paused","${j.message.take(180)} $cost")
+            else -> {}
+        }
+    }
+
+    fun stop() {
+        if (!working || stopping) return
+        Diagnostics.event("ai.stop","steps=${currentJob?.draft?.size ?: 0}")
+        stopping = true
+        status = "Stopping…"
+        request?.stop()
+        task?.cancel()
+    }
+
+    private suspend fun online(): Boolean {
+        val m = app.getSystemService(ConnectivityManager::class.java)
+        fun ready(c: NetworkCapabilities?) = c != null && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        if (ready(m.getNetworkCapabilities(m.activeNetwork))) return true
+        return withTimeoutOrNull(15 * 60_000L) {
+            suspendCancellableCoroutine<Boolean> { wait ->
+                val watch = object : ConnectivityManager.NetworkCallback() {
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                        if (ready(caps) && wait.isActive) { runCatching { m.unregisterNetworkCallback(this) }; wait.resume(true) }
+                    }
+                }
+                wait.invokeOnCancellation { runCatching { m.unregisterNetworkCallback(watch) } }
+                m.registerDefaultNetworkCallback(watch)
+            }
+        } == true
+    }
+
+    private fun runner(job: Job, service: Provider?): JobRunner {
+        val cost = Prices.of(job.host,job.model)
+        val trace = System.nanoTime()
+        val log: (String,String) -> Unit = { event,data -> Diagnostics.event(event,"turn=$trace $data") }
+        return JobRunner(store,ledger,Cad.book,cost,
+            native = { j,cmd,data -> check(j,cmd,data) },
+            send = { body,readOnly,round,used ->
+                val call = ModelCall(log,progress = { scope.launch { if (working && !stopping) say(if (it == "thinking") "Claude is thinking…" else "Claude is writing the next step…") } },used = used)
+                request = call
+                withContext(Dispatchers.IO) { call.send(checkNotNull(service),body,readOnly,round) }
+            },online = ::online,valid = { job.info.stamp == Cad.design },
+            note = { if (!stopping) say(it) },changed = { version++ },report = log)
+    }
+
+    private suspend fun check(job: Job, command: String, payload: String): JSONObject {
+        val worker = CadWorker.phone
+        if (command != "assistant.stage") return worker.query(command,payload)
+        val reply = store.copies(job).check(payload,{ job.info.stamp == Cad.design },worker::query) { copy ->
+            Diagnostics.event("ai.copy","saved=${copy != null} steps=${copy?.steps ?: 0}")
+        }
+        val open = reply.optJSONObject("result")?.optJSONObject("draft")?.optBoolean("sketch_open",true) ?: true
+        if (reply.optBoolean("ok") && !open && Cad.foreground && !JSONObject(payload).has("query")) {
+            // Shows the part growing. A failed picture never affects the job.
+            runCatching { worker.preview(JSONObject(payload).getJSONObject("plan").toString()) }
+                .onSuccess { Cad.showGhost(it) }.onFailure { if (it is CancellationException) throw it }
+        }
+        return reply
+    }
+
+    private suspend fun picture(plan: Proposal?) {
+        if (plan == null) return
+        runCatching { CadWorker.phone.preview(plan.payload) }.onSuccess { Cad.showGhost(it) }
+            .onFailure { if (it is CancellationException) throw it }
+    }
+
+    // ---------- the owner's actions ----------
+
+    private fun targets(): List<Target> {
+        if (automatic) return listOf(Target("body",Cad.scene.bodies.single().name,-1,emptyList(),null))
+        return Cad.selection.map { Target(it) }
+    }
+
+    /** First tap. Ends with an answer, or with a plan and price that wait for approval. */
+    fun begin() {
+        val service = provider ?: return
+        if (!canStart) return
+        if (CadWorker.phone.occupied) { status = "The last check is still stopping. Try again in a moment."; return }
+        val ask = kind == JobKind.ASK
+        val planned = needsPlan
+        val share = shareSelection && kind != JobKind.NEW || shareSelection && Cad.selection.isNotEmpty()
+        val info = RequestContext(Cad.design,if (share) targets() else emptyList(),shareSummary || ask,share || kind == JobKind.NEW,share && automatic)
+        val scene = Cad.scene
+        val document = Cad.doc
+        val text = draft.trim()
+        val photoNow = photo
+        val view = shareView
+        val type = kind
+        val past = if (!historyEnabled) emptyList() else saved.filter { it.state in setOf(JobState.ANSWERED,JobState.APPLIED) }
+            .take(4).reversed().map { Exchange(it.question,it.message.ifBlank { "Done." }.take(1500)) }
         undoAt = null
-    }
-
-    private fun preserve() {
-        active?.takeIf { (it.model.count>0 || it.model.interrupted != null) && it.info.stamp.uid == Cad.design.uid }?.let {
-            checkpoint = it
-            resumeAuto = false
-            if (!it.logged) {
-                // A timeout outside CadTurn still owns a chat row. Recovery must
-                // never overwrite a previous job's Apply or Undo receipt.
-                if (entries.size >= 48) entries.removeAt(0)
-                entries.add(ChatEntry(it.question,"Paused before completion.",usedImage=it.pictures.isNotEmpty(),calls=it.attempts))
-                it.logged = true
+        run(ask || planned,if (ask) "Asking…" else "Getting ready…") {
+            val pictures = mutableListOf<String>()
+            if (view) pictures.add(Attachments.view(checkNotNull(Cad.viewport)))
+            if (photoNow != null) pictures.add(photoNow)
+            val context = withContext(Dispatchers.Default) {
+                info.providerContext(scene,document.optJSONArray("sketches")?.length() ?: 0,document.optJSONArray("timeline")?.length() ?: 0)
+            }
+            val job = Job(Job.id(),System.currentTimeMillis(),type,text,info,context,past,pictures,service.uri.host,service.model)
+            val base = store.base(job)
+            check(base.parentFile!!.mkdirs())
+            val copied = suspendCancellableCoroutine<Boolean> { w -> Cad.saveRecovery(base) { if (w.isActive) w.resume(it) } }
+            // Without this copy the job could not be recovered, so do not spend anything.
+            if (!copied || base.length() == 0L) {
+                store.delete(job.id)
+                throw RequestFailure("Could not save a starting copy of your design. Nothing was sent. Check free storage.")
+            }
+            currentJob = job
+            live[job.id] = job
+            val runner = runner(job,service)
+            if (ask) {
+                runner.answer(job,service)
+                status = if (job.state == JobState.ANSWERED) "" else job.message
+            } else {
+                if (planned) runner.plan(job,service) else { job.plannedSteps = 3; job.state = JobState.PLANNED }
+                job.estimate = Estimator.build(job.plannedSteps,Prices.of(job.host,job.model),withContext(Dispatchers.IO) { ledger.history(job.model) },job.pictures.size)
+                withContext(Dispatchers.IO) { store.save(job) }
+                status = ""
             }
             draft = ""
             photo = null
@@ -208,384 +358,190 @@ internal class AssistantController(context: Context, private val scope: Coroutin
         }
     }
 
-    private fun removeCopy(item: OfflineDrafts.Copy?) {
-        if (item == null || item != offlineCopy) return
-        if (item.file.delete() || !item.file.exists()) offlineCopy = null
-        else status = "Could not remove the offline copy."
-    }
-
-    fun forgetCopy() {
-        if (!working && !thisDraftCopy) removeCopy(offlineCopy)
-    }
-
-    fun exportCopy(name: String, to: Uri) {
-        val item = offlineCopy?.takeIf { it.file.name == name && !working }
-        if (item == null) {
-            // The picker has already created an empty file. Say so instead of returning quietly.
-            status = "The checked copy was not ready. Nothing was saved, so the new file is empty. Tap Save .sc copy again."
-            return
-        }
-        val id = ++serial
-        working = true
-        status = "Saving the checked design locally…"
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    com.gluform.app.DocumentTransfer.send(item.file,
-                        { app.contentResolver.openOutputStream(to,"wt") },{ app.contentResolver.openInputStream(to) })
-                }
-                if (id == serial) status = "Saved a separate .sc design. Open it from File. No model call."
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { if (id == serial) status = "Could not export. Your offline copy is still available." }
-            finally { if (id == serial) working = false }
-        }
-    }
-
-    private suspend fun checkStage(session: Session, id: Long, command: String, payload: String): JSONObject {
-        val worker = CadWorker.phone
-        if (command != "assistant.stage") return worker.query(command,payload)
-        return copies.check(payload,{ id == serial && current(session.info) },worker::query) { saved ->
-            session.copyFailed = saved == null
-            if (saved != null) {
-                session.copy = saved
-                offlineCopy = saved
-            }
-            Diagnostics.event("ai.copy","saved=${saved!=null} steps=${saved?.steps ?: 0}")
-        }
-    }
-
-    fun retryLocal(closeSketch: Boolean = false) {
-        val session = checkpoint ?: return
-        if (!canRetry || pending != null) return
-        if (closeSketch) {
-            if (!session.model.offerFinishSketch(session.info,Cad.book)) {
-                status = "Could not close this sketch locally. Your draft stays open."
-                return
-            }
-        } else if (!retryAvailable) return
-        val id = ++serial
-        working = true
-        status = if (closeSketch) "Checking sketch closure…" else "Checking received steps again on this phone…"
-        job = scope.launch {
-            try {
-                val ok = session.model.retryCheck(session.context,
-                    { id == serial && current(session.info) && canUseDesign },
-                    { cmd,data -> checkStage(session,id,cmd,data) })
-                if (id == serial) status = if (ok) "Local check passed. No model call."
-                    else "The trial did not pass. Earlier checked steps are unchanged."
-            } catch (e: CancellationException) { throw e }
-            catch (e: RequestFailure) { if (id == serial) status = e.display }
-            catch (_: Exception) { if (id == serial) status = "Check interrupted. No model call." }
-            finally { if (id == serial) { working = false; job = null } }
-        }
-    }
-
-    fun reviewChecked() {
-        val session = checkpoint ?: return
-        val partial = session.model.localReview ?: return
-        if (pending != null || !fresh(partial)) return
-        pending = partial
-        reviewCopy = session.copy
-        status = "Local review. Back keeps the job paused. Apply ends this job."
-    }
-
-    fun discard() {
-        if (working || pending != null) return
-        removeCopy(checkpoint?.copy)
-        checkpoint = null
-        resumeAuto = false
-        draft = ""
-        status = "Draft discarded. No changes applied."
-    }
-
-    fun stop() {
-        if (working) Diagnostics.event("ai.stop","stages=${active?.model?.count ?: 0}")
-        preserve()
-        active = null
-        serial++
-        request?.stop()
-        request = null
-        job?.cancel()
-        job = null
-        working = false
-        status = "Stopped. No changes applied."
-    }
-
-    fun dispose() {
-        stop()
-        preview = null
-        photo = null
-        provider = null
-        checkpoint = null
-    }
-
-    fun reference(uri: Uri?) {
-        if (working || pending != null) return
-        if (uri == null) { photo = null; return }
-        val id = ++serial
-        working = true
-        status = "Preparing photo…"
-        job = scope.launch {
-            try {
-                val value = withContext(Dispatchers.IO) { Attachments.reference(app.contentResolver, uri) }
-                if (id == serial) { photo = value; status = "Reference photo ready to send." }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                if (id == serial) status = "Choose a PNG, JPEG or WebP under 16 MiB."
-            } finally { if (id == serial) { working = false; job = null } }
-        }
-    }
-
-    private fun targets(): List<Target> {
-        if (automatic) return listOf(Target("body", Cad.scene.bodies.single().name, -1, emptyList(), null))
-        return Cad.selection.map { Target(it) }
-    }
-    private fun current(context: RequestContext) = context.isCurrent(Cad.design, targets())
-    fun fresh(p: Proposal) = current(p.context) && canUseDesign && !working
-
-    fun send() {
+    /** Starts an approved plan, or carries on with a paused or finished one. */
+    fun proceed() {
         val service = provider ?: return
-        if (!canSend) return
-        if (CadWorker.phone.occupied) {
-            status = "A previous CAD check is still stopping. Wait before sending again."
-            return
-        }
-        val saved = checkpoint
-        val budget = requestBudget
-        val addition = draft.trim()
-        val question = saved?.question ?: addition
-        val info = saved?.info ?: RequestContext(Cad.design, if (shareSelection) targets() else emptyList(), shareSummary, shareSelection, automatic)
-        val scene = Cad.scene
-        val multi = allowFollowups
-        val book = Cad.book
-        val document = Cad.doc
-        val sketches = Cad.doc.optJSONArray("sketches")?.length() ?: 0
-        val features = Cad.doc.optJSONArray("timeline")?.length() ?: 0
-        val read = readOnly
-        val includeView = shareView
-        val image = photo
-        val past = if (!historyEnabled) emptyList() else entries.takeLast(6).map {
-            Exchange(it.question, listOf(it.answer, it.outcome).filter(String::isNotBlank).joinToString("\n"))
-        }
-        val id = ++serial
-        val traceId = System.nanoTime()
-        val report: (String,String) -> Unit = { event, data -> Diagnostics.event(event,"turn=$traceId $data") }
-        var step = ""
-        val call = ModelCall(report,progress = { note ->
-            scope.launch { if (id == serial && working && step.isNotEmpty()) status = "$step $note" }
-        })
-        report("ai.turn.begin","budget=$budget resume=${saved!=null} readOnly=$read")
-        request = call
-        working = true
-        status = if (includeView) "Capturing the CAD view…" else "Preparing request…"
-        job = scope.launch {
-            try {
-                val pictures = saved?.pictures?.toMutableList() ?: mutableListOf<String>()
-                if (includeView) pictures.add(Attachments.view(checkNotNull(Cad.viewport)))
-                if (image != null) pictures.add(image)
-                val context = saved?.context ?: withContext(Dispatchers.Default) {
-                    val data = info.providerContext(scene, sketches, features)
-                    if (info.shareSummary) {
-                        for (name in listOf("timeline","sketches")) {
-                            val source = document.optJSONArray(name) ?: continue
-                            val recent = org.json.JSONArray()
-                            for (i in maxOf(0,source.length()-50) until source.length()) {
-                                val item = source.optJSONObject(i) ?: continue
-                                val brief = JSONObject()
-                                for (key in listOf("id","type","suppressed","profiles","curves","dof")) {
-                                    val value = item.opt(key)
-                                    if (value is Number || value is Boolean || (key == "type" && value is String)) {
-                                        brief.put(key,value)
-                                    }
-                                }
-                                recent.put(brief)
-                            }
-                            data.put(name,recent)
-                        }
-                    }
-                    data
-                }
-                val session = saved ?: Session(info,question,context,pictures,past)
-                if (saved != null && addition.isNotBlank()) {
-                    val details = context.optJSONArray("user_clarifications") ?: JSONArray()
-                    details.put(addition)
+        val job = currentJob ?: return
+        if (working || !attached || blocker != null) return
+        val note = reply.trim()
+        reply = ""
+        pending = null
+        val unplanned = job.state == JobState.PAUSED && job.draft.size == 0 && job.plannedSteps == 0
+        run(true,"Starting…") {
+            if (note.isNotEmpty()) {
+                if (job.state == JobState.PLANNED || unplanned) job.changes = listOf(job.changes,note).filter { it.isNotBlank() }.joinToString("\n")
+                else {
+                    val details = job.context.optJSONArray("user_clarifications") ?: JSONArray()
+                    details.put(note.take(3000))
                     if (details.length() > 6) details.remove(0)
-                    context.put("user_clarifications",details)
-                }
-                active = session
-                session.logged = false
-                session.attempts = 0
-                val turn = CadTurn(info,book,read,multi,
-                    valid = { id == serial && isActive && current(info) && canUseDesign },
-                    native = { command, payload -> checkStage(session,id,command,payload) },
-                    progress = { if (id == serial) status = it },report=report)
-                // Check the 12 minute budget between paid calls. Give a reply
-                // already in flight time to arrive and finish its local check.
-                val deadline = System.nanoTime() + 720_000_000_000L
-                // One last call may still be streaming when the budget ends.
-                val grace = ModelCall.CALL_MS + 180_000L
-                val outcome = withTimeout(if (multi && !read) 720_000L + grace else grace) {
-                    turn.run(context,session.model,budget,{ System.nanoTime() - deadline < 0 }) { round, more, input ->
-                        val checked = if (session.model.count > 0) " · ${session.model.progress}" else ""
-                        step = "Request $round of $budget$checked · ${service.uri.host}"
-                        status = "$step…"
-                        val body = withContext(Dispatchers.Default) {
-                            ModelApi.request(service,session.past,question,input,pictures,read,book,more)
-                        }
-                        if (id != serial || !current(info) || !canUseDesign) throw RequestFailure("The model or picks changed. Send again.")
-                        session.attempts = round
-                        try {
-                            withContext(Dispatchers.IO) { call.send(service,body,read,round) }
-                        } finally { step = "" }
-                    }
-                }
-                if (id != serial || !isActive || !current(info)) return@launch
-                val proposal = outcome.proposal
-                report("ai.turn.end","requests=${outcome.calls} paused=${outcome.paused} review=${proposal!=null} steps=${session.model.size}")
-                if (entries.size >= 48) entries.removeAt(0)
-                pending = proposal
-                reviewCopy = if (proposal != null) session.copy else null
-                checkpoint = session.takeIf { outcome.paused }
-                resumeAuto = false
-                session.logged = true
-                val sent = if (saved == null) question else addition.ifBlank { "Continue the draft" }
-                entries.add(ChatEntry(sent, outcome.answer, usedImage = pictures.isNotEmpty(), calls = outcome.calls))
-                draft = ""
-                photo = null
-                shareView = false
-                status = when {
-                    outcome.paused && outcome.answer.contains("timed out",ignoreCase=true) -> "Timed out. No automatic retry."
-                    outcome.paused -> "Paused. Nothing has been applied."
-                    proposal != null -> ""
-                    else -> "Reply only. No design changes."
-                }
-            } catch (_: TimeoutCancellationException) {
-                call.stop()
-                report("ai.turn.timeout","budget=$budget")
-                if (id == serial) status = "Job time limit reached. No automatic retry. Nothing applied."
-            } catch (e: CancellationException) { throw e }
-            catch (e: RequestFailure) { if (id == serial) status = e.display }
-            catch (_: Exception) { if (id == serial) status = "Could not finish the request. Check the view, picks and connection." }
-            finally {
-                if (id == serial) {
-                    if (pending == null) preserve()
-                    active = null
-                    request = null
-                    working = false
-                    job = null
+                    job.context.put("user_clarifications",details)
                 }
             }
+            val runner = runner(job,service)
+            if (unplanned) {
+                runner.plan(job,service)
+                job.estimate = Estimator.build(job.plannedSteps,Prices.of(job.host,job.model),withContext(Dispatchers.IO) { ledger.history(job.model) },job.pictures.size)
+                withContext(Dispatchers.IO) { store.save(job) }
+                status = ""
+                return@run
+            }
+            val plan = runner.build(job,service)
+            pending = plan
+            status = if (plan == null) "" else "Ready. Look it over, then add it to your design."
+            if (Cad.foreground) picture(plan)
         }
     }
 
-    private fun record(label: String, outcome: String = label) {
-        if (entries.isNotEmpty()) entries[entries.lastIndex] = entries.last().copy(result = label, outcome = outcome)
-    }
-
-    fun deny() {
-        if (working || pending == null) return
-        preview = null
-        pending = null
-        if (paused) {
-            status = "Draft still paused."
-        } else {
-            removeCopy(reviewCopy)
-            record("Declined. No changes applied.")
-            status = ""
-        }
-        reviewCopy = null
-    }
-
-    fun inspect() {
-        val plan = previewPlan ?: return
-        if (!fresh(plan)) return
-        val id = ++serial
-        status = "Preparing a temporary model…"
-        working = true
-        job = scope.launch {
-            try {
-                val temp = CadWorker.phone.preview(plan.payload)
-                if (id != serial) return@launch
-                preview = temp.takeIf { current(plan.context) && (it.bodies.isNotEmpty() || it.sketches.isNotEmpty()) }
-                status = if (preview == null) "Preview unavailable. Your design is unchanged." else ""
-            } catch (e: CancellationException) { throw e }
-            catch (e: RequestFailure) { if (id == serial) status = e.display }
-            catch (_: Exception) { if (id == serial) status = "Could not preview these edits." }
-            finally { if (id == serial) { job = null; working = false } }
+    /** Uses what has been checked so far. Free. */
+    fun useChecked() {
+        val job = currentJob ?: return
+        if (working || !attached) return
+        run(false,"Checking on this phone. This is free.") {
+            val plan = runner(job,null).wrapUp(job)
+            pending = plan
+            status = if (plan == null) "There is no finished step to use yet." else "These steps are checked. The part may be incomplete."
+            picture(plan)
         }
     }
+
+    fun review() { pending?.let { plan -> if (!working && Cad.ghost == null) run(false,"Loading the preview…") { picture(plan); status = "" } } }
+    fun back() { if (!working) { pending = null; Cad.showGhost(null); status = "" } }
+
+    fun fresh(p: Proposal) = attached && p.context.stamp == Cad.design && blocker == null && !working
 
     fun apply() {
         val plan = pending ?: return
+        val job = currentJob ?: return
         if (!fresh(plan)) return
-        val id = ++serial
-        preview = null
-        working = true
-        status = "Preparing approved edits…"
-        job = scope.launch {
-            var submitted = false
-            try {
-                val ticket = CadWorker.phone.prepare(plan.payload)
-                if (serial != id || !current(plan.context) || !canUseDesign || !Cad.foreground) {
-                    CadWorker.phone.discard(ticket)
-                    if (serial == id) status = "Nothing applied. Return to the unchanged design to apply."
-                    return@launch
-                }
-                // From here the normal edit queue owns the commit. It will check the stamp again.
-                job = null
-                commit(ticket,id,plan)
-                submitted = true
-            } catch (e: CancellationException) { throw e }
-            catch (e: RequestFailure) { if (id == serial) status = e.display }
-            catch (_: Exception) { if (id == serial) status = "Could not prepare this change." }
-            finally { if (!submitted && id == serial) { job = null; working = false } }
-        }
-    }
-
-    private fun commit(ticket: Long, id: Long, plan: Proposal) {
-        status = "Applying approved edits…"
-        Cad.exec("assistant.commit", JSONObject().put("ticket",ticket), quiet = true) { r ->
-            if (id != serial) return@exec
-            working = false
-            if (r == null) {
-                status = Cad.lastError ?: "Could not apply these edits."
-                return@exec
+        run(false,"Adding it to your design…") {
+            val ticket = CadWorker.phone.prepare(plan.payload)
+            if (job.info.stamp != Cad.design) {
+                CadWorker.phone.discard(ticket)
+                throw RequestFailure("The design changed, so nothing was added. Your result is still saved.")
             }
+            val result = suspendCancellableCoroutine<JSONObject?> { w ->
+                Cad.exec("assistant.commit",JSONObject().put("ticket",ticket),quiet = true) { if (w.isActive) w.resume(it) }
+            } ?: throw RequestFailure("Could not add it. Your result is still saved. " + Cad.lastError.orEmpty())
             undoAt = Cad.design
-            val count = plan.descriptions.size
-            val steps = JSONObject(plan.payload).getJSONArray("steps")
-            record("Applied $count " + (if (count == 1) "change" else "changes") + " · one undo step",
-                "Applied on the phone. Earlier target numbers are no longer valid. Steps: $steps")
+            job.state = JobState.APPLIED
+            job.message = "Added to the design: ${plan.descriptions.size} steps."
+            withContext(Dispatchers.IO) { store.save(job) }
+            live.remove(job.id)
+            currentJob = null
             pending = null
-            checkpoint = null
-            resumeAuto = false
-            draft = ""
-            status = ""
-            removeCopy(reviewCopy)
-            reviewCopy = null
+            Cad.showGhost(null)
             Cad.selection.clear()
-            if (r.optInt("after") > r.optInt("before") || Cad.scene.bodies.isEmpty() ||
-                steps.getJSONObject(0).getString("op") in setOf("box", "cylinder", "sphere")) Cad.fit() else Cad.push()
+            if (result.optInt("after") >= result.optInt("before")) Cad.fit() else Cad.push()
+            status = "Added. Save your design from the top bar. One Undo removes the whole change."
+            kind = JobKind.CHANGE
         }
     }
 
     fun undo() {
         val stamp = undoAt ?: return
-        if (!canUndo || !canUseDesign) return
-        val id = ++serial
-        working = true
-        status = "Undoing…"
-        Cad.exec("assistant.undo", stamp.json(), quiet = true) { r ->
-            if (id != serial) return@exec
-            working = false
+        if (!canUndo || blocker != null) return
+        run(false,"Undoing…") {
+            val ok = suspendCancellableCoroutine<JSONObject?> { w -> Cad.exec("assistant.undo",stamp.json(),quiet = true) { if (w.isActive) w.resume(it) } } != null
             undoAt = null
-            if (r != null) {
-                Cad.selection.clear()
-                Cad.push()
-                status = "Undid the last assistant edit."
-                val i = entries.indexOfLast { it.outcome.startsWith("Applied on the phone.") }
-                if (i >= 0) entries[i] = entries[i].copy(result = status, outcome = "The last approved edits were undone.")
-            } else status = Cad.lastError ?: "Undo unavailable."
+            Cad.selection.clear()
+            Cad.push()
+            status = if (ok) "Removed the last AI change. It is still in Saved AI work." else Cad.lastError ?: "Undo unavailable."
         }
     }
+
+    /** Puts the job away. It stays in Saved AI work. */
+    fun close() {
+        if (working) return
+        currentJob = null
+        pending = null
+        reply = ""
+        status = ""
+        Cad.showGhost(null)
+        scope.launch { refresh() }
+    }
+
+    fun delete(job: Job) {
+        if (working) return
+        if (currentJob?.id == job.id) close()
+        live.remove(job.id)
+        scope.launch {
+            val gone = withContext(Dispatchers.IO) { store.delete(job.id) }
+            if (!gone) status = "Could not delete this job."
+            refresh()
+        }
+    }
+
+    /** True when opening a saved job would replace unsaved changes. */
+    fun replacesWork(job: Job) = !inMemory(job) && Cad.dirty && (Cad.doc.optJSONArray("timeline")?.length() ?: 0) > 0
+    private fun inMemory(job: Job) = live[job.id]?.info?.stamp == Cad.design
+
+    fun open(entry: Job) {
+        if (working) return
+        undoAt = null
+        pending = null
+        Cad.showGhost(null)
+        val kept = live[entry.id]?.takeIf { inMemory(entry) }
+        if (kept != null || entry.state == JobState.ANSWERED) {
+            currentJob = kept ?: entry
+            if (kept?.state == JobState.READY) { pending = kept.draft.last; review() }
+            status = ""
+            return
+        }
+        run(false,"Opening your saved work…") {
+            val job = withContext(Dispatchers.IO) { store.load(entry.id) } ?: throw RequestFailure("This saved job could not be read.")
+            val base = store.base(job)
+            if (base.length() == 0L) throw RequestFailure("The starting design for this job is missing. Use Save as .sc instead.")
+            lock = false
+            val opened = suspendCancellableCoroutine<Boolean> { w -> Cad.exec("doc.open",JSONObject().put("path",base.absolutePath)) { if (w.isActive) w.resume(it != null) } }
+            lock = true
+            if (!opened) throw RequestFailure("Could not open the starting design for this job.")
+            job.info = job.info.copy(stamp = Cad.design)
+            if (!runner(job,null).restore(job)) throw RequestFailure("The saved steps could not be checked again. Use Save as .sc instead.")
+            live[job.id] = job
+            currentJob = job
+            if (job.state == JobState.READY || job.state == JobState.APPLIED) {
+                job.state = JobState.READY
+                pending = job.draft.last
+            }
+            withContext(Dispatchers.IO) { store.save(job) }
+            picture(job.draft.localReview)
+            status = ""
+        }
+    }
+
+    /** A different design was opened. Paid work stays saved with its own copy. */
+    fun designChanged() {
+        if (working) return
+        if (currentJob != null && !attached && currentJob?.state != JobState.ANSWERED) close()
+        if (Cad.scene.bodies.isEmpty() && kind == JobKind.CHANGE) kind = JobKind.NEW
+    }
+
+    fun copyOf(job: Job) = store.copies(job).latest()
+    fun exportCopy(id: String, to: Uri) {
+        scope.launch {
+            status = try {
+                withContext(Dispatchers.IO) {
+                    val file = checkNotNull(store.copies(checkNotNull(store.load(id))).latest()).file
+                    DocumentTransfer.send(file,{ app.contentResolver.openOutputStream(to,"wt") },{ app.contentResolver.openInputStream(to) })
+                }
+                "Saved a separate .sc design. Open it from File."
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { "Could not save the copy. It is still in Saved AI work." }
+        }
+    }
+
+    fun reference(uri: Uri?) {
+        if (working) return
+        if (uri == null) { photo = null; return }
+        run(false,"Preparing photo…") {
+            photo = try { withContext(Dispatchers.IO) { Attachments.reference(app.contentResolver,uri) } }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { throw RequestFailure("Choose a PNG, JPEG or WebP under 16 MB.") }
+            status = "Photo added."
+        }
+    }
+
+    var askedNotifications: Boolean
+        get() = prefs.getBoolean("asked-notifications",false)
+        set(v) { prefs.edit().putBoolean("asked-notifications",v).apply() }
 }

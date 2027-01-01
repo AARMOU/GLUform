@@ -158,7 +158,7 @@ class AssistantTest {
 
     @Test fun staleRequestsReadOnlyAndRequestBudgetsStopTheLoop() {
         for ((read,multi,stale,budget) in listOf(
-            listOf(0,1,0,4),listOf(0,0,0,1),listOf(1,1,0,1),listOf(0,1,1,1))) {
+            listOf(0,1,0,3),listOf(0,0,0,1),listOf(1,1,0,1),listOf(0,1,1,1))) {
             var calls = 0
             var checks = 0
             val turn = CadTurn(context,book,read==1,multi==1,{ stale==0 || calls==0 },{cmd,_ ->

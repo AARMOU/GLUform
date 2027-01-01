@@ -12,6 +12,16 @@ class ViewportLayoutTest {
         }
     }
 
+    @Test fun openingTheKeyboardNeverMovesTheAssistant() {
+        // Galaxy Z Fold 6 at 420 dpi: unfolded 707 x 823 dp, rotated 823 x 707, cover 350 x 823.
+        // The old rule used the height left above the keyboard, about 498 dp.
+        assertFalse(ViewportLayout.assistantBeside(707f,823f))
+        assertFalse(ViewportLayout.assistantBeside(823f,707f))
+        assertFalse(ViewportLayout.assistantBeside(350f,823f))
+        assertTrue("The height with the keyboard open must not be used here",ViewportLayout.assistantBeside(707f,498f))
+        assertTrue(ViewportLayout.assistantBeside(823f,350f))
+    }
+
     @Test fun wideScreensKeepAtLeastMinimumCanvasWidth() {
         val threshold = ViewportLayout.MIN_DOCKED_LAYOUT_WIDTH_DP.toFloat()
         assertFalse(ViewportLayout.useCompactLayout(threshold))

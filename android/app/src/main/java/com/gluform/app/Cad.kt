@@ -47,6 +47,21 @@ object Cad : ViewportHost {
     private val engine = Executors.newSingleThreadExecutor { r -> Thread(null, r, "engine", 64L shl 20) }
     private val main = Handler(Looper.getMainLooper())
     internal var foreground = false
+    /** Why the design cannot be edited now, or null. Editing during a paid AI job would make
+     * its result unusable, so edits wait until the job ends or is stopped. */
+    internal var editLock: () -> String? = { null }
+    private val readOnly = setOf("document.inspect", "file.export", "file.export_stl")
+    internal fun locked(): Boolean = editLock()?.also { message = it } != null
+    /** A checked AI draft drawn instead of the design. The design itself is unchanged. */
+    internal var ghost by mutableStateOf<Scene?>(null)
+        private set
+    internal fun showGhost(next: Scene?) {
+        if (ghost === next) return
+        val fresh = ghost == null && next != null
+        ghost = next
+        if (fresh) next?.bounds()?.let { cam = cam.fit(it) }
+        push()
+    }
 
     var scene by mutableStateOf(Scene.EMPTY)
     private var cam by mutableStateOf(Camera())
@@ -184,6 +199,7 @@ object Cad : ViewportHost {
     /** Only GLUform-owned temporary Fusion copies may be passed as stagedFusion. */
     internal fun execStaged(cmd: String, params: JSONObject, quiet: Boolean = false,
         shouldExecute: () -> Boolean, stagedFusion: java.io.File?, then: (JSONObject?) -> Unit) {
+        if (!cmd.startsWith("assistant.") && cmd !in readOnly && locked()) { stagedFusion?.delete(); then(null); return }
         val begun = System.nanoTime()
         val logParams = if (cmd.startsWith("assistant.")) "[local edit]" else Diagnostics.safeParams(params)
         Diagnostics.event("engine.command.begin", "name=" + cmd + " quiet=" + quiet + " params=" + logParams)
@@ -218,6 +234,7 @@ object Cad : ViewportHost {
 
     /** Run several commands as one step: stops at the first failure and undoes what ran before it. */
     fun execAll(steps: List<Pair<String, JSONObject>>, then: (Boolean) -> Unit = {}) {
+        if (locked()) { then(false); return }
         busy++
         engine.execute {
             var err: String? = null; var done = 0
@@ -268,7 +285,7 @@ object Cad : ViewportHost {
 
     fun undo() = exec("edit.undo")
     fun redo() = exec("edit.redo")
-    fun newDesign() { engine.execute { Native.reset() }; selection.clear(); form = null; exec("document.inspect", quiet = true) { camera = Camera(); markSaved() } }
+    fun newDesign() { if (locked()) return; engine.execute { Native.reset() }; selection.clear(); form = null; exec("document.inspect", quiet = true) { camera = Camera(); markSaved() } }
 
     // ---------- rendering ----------
 
@@ -297,6 +314,7 @@ object Cad : ViewportHost {
                 bodyNames.addAll(f.list(fd.key))
             }
         }
+        ghost?.let { onFrame?.invoke(RenderState(it, cam, emptyList(), emptyList(), shaded, edges, grid, xray, density, light, emptySet())); return }
         onFrame?.invoke(RenderState(scene, cam, faces, ov, shaded, edges, grid, xray, density, light, bodyNames))
     }
 
@@ -368,7 +386,7 @@ object Cad : ViewportHost {
         return if (m <= e) circle(ux, uy, r, s, e) else circle(ux, uy, r, e - 2 * PI, s)
     }
 
-    fun fit() { camera = cam.fit(scene.bounds()) }
+    fun fit() { camera = cam.fit((ghost ?: scene).bounds()) }
     fun view(yaw: Double, pitch: Double) { camera = cam.copy(yaw = yaw, pitch = pitch) }
     fun lookAtSketch() { val s = scene.active ?: return; camera = cam.lookAt(s.normal, s.x).let { c -> if (scene.bounds() == null) c.copy(tx = s.origin[0], ty = s.origin[1], tz = s.origin[2]) else c } }
 
@@ -517,6 +535,7 @@ object Cad : ViewportHost {
     }
 
     override fun tap(x: Float, y: Float) {
+        if (ghost != null) return
         val info = sketch
         if (info != null && sketchTool != "project") {
             when (sketchTool) {

@@ -187,19 +187,48 @@ class AgentRecoveryTest {
         }
     }
 
-    @Test fun deadlineWaitsForTheCurrentCheckedResultAndNeverStartsAnotherPaidCall() {
+    @Test fun aLongJobIsNotCutOffAndStagesGrowBackAfterARepair() {
         runBlocking {
-            var paid=0
-            val draft=CadDraft()
-            val turn=CadTurn(info,CommandBook.EMPTY,false,true,{true},{ _,_ -> checked(1) },{})
-            val pause=turn.run(JSONObject(),draft,timeLeft={false}) { _,_,_ ->
-                paid++
-                stage(box(5))
+            val limits=mutableListOf<Int>()
+            var n=0
+            val turn=CadTurn(info,CommandBook.EMPTY,false,true,{true},{ _,body ->
+                checked(JSONObject(body).getJSONObject("plan").getJSONArray("steps").length())
+            },{})
+            val done=turn.run(JSONObject()) { round,_,data ->
+                limits.add(data.getInt("stage_limit"))
+                assertFalse(data.has("requests_left_including_this"))
+                when {
+                    round==2 -> cutoff()
+                    round<=30 -> stage(box(n++))
+                    else -> finish()
+                }
             }
-            assertTrue(pause.paused)
-            assertEquals(1,paid)
-            assertEquals(1,pause.calls)
-            assertEquals(1,draft.localReview!!.descriptions.size)
+            assertEquals(31,done.calls)
+            assertEquals(29,done.proposal!!.descriptions.size)
+            assertEquals(listOf(8,8,2,4,8,8),limits.take(6))
+        }
+    }
+
+    @Test fun aStuckJobStopsPayingForTheSameWork() {
+        runBlocking {
+            // The same step fails every time.
+            val failing=CadTurn(info,CommandBook.EMPTY,false,true,{true},{ _,body ->
+                val size=JSONObject(body).getJSONObject("plan").getJSONArray("steps").length()
+                if (size==1) checked(1) else JSONObject("""{"ok":false,"error":"Step 2 failed"}""")
+            },{})
+            var calls=0
+            val stuck=failing.run(JSONObject()) { _,_,_ -> calls++; stage(box(calls)) }
+            assertTrue(stuck.paused && stuck.answer.startsWith("Stuck"))
+            assertEquals(4,calls)
+            // Every step passes, but the model keeps redoing the same stage.
+            calls=0
+            val circling=CadTurn(info,CommandBook.EMPTY,false,true,{true},{ _,_ -> checked(1) },{})
+            val loop=circling.run(JSONObject()) { round,_,_ ->
+                calls++
+                stage(box(calls)).also { if (round>1) it.edits!!.put("mode","revise") }
+            }
+            assertTrue(loop.paused && loop.answer.startsWith("Stuck"))
+            assertEquals(1+CadTurn.NO_PROGRESS,calls)
         }
     }
 

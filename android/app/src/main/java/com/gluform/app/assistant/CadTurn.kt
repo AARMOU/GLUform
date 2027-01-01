@@ -17,8 +17,17 @@ internal class CadTurn(
     private val valid: () -> Boolean,
     private val native: suspend (String, String) -> JSONObject,
     private val progress: (String) -> Unit,
-    private val report: (String,String) -> Unit = {_,_ ->}
+    private val report: (String,String) -> Unit = {_,_ ->},
+    /** Everything known so far is worth saving. */
+    private val checkpoint: () -> Unit = {}
 ) {
+    companion object {
+        /** An approved job runs until it is finished or stuck, not until a set number of calls. */
+        const val UNLIMITED = Int.MAX_VALUE
+        const val FAILURES = 3
+        const val NO_PROGRESS = 8
+        const val LOOKUPS = 4
+    }
     private fun checkCurrent() {
         if (!valid()) throw RequestFailure("Design or selection changed. Send again with the current picks.")
     }
@@ -108,17 +117,19 @@ internal class CadTurn(
     }
 
     suspend fun run(context: JSONObject, draft: CadDraft = CadDraft(),
-                    budget: Int = CommandBook.MAX_CALLS,
-                    timeLeft: () -> Boolean = { true },
+                    budget: Int = UNLIMITED,
                     ask: suspend (Int, Boolean, JSONObject) -> Reply): TurnResult {
         val agent = allowFollowups && !readOnly
-        require(budget in 1..CommandBook.MAX_CALLS)
+        require(budget >= 1)
         // A single paid continuation is still a staged job, including its original
         // references. It cannot make another provider request, even for repairs.
         val rounds = if (agent) budget else 1
         check(draft.interrupted == null)
         var failures = 0
         var cutoffs = 0
+        var idle = 0
+        var lookups = 0
+        var furthest = draft.size
         var lastReason = "Request limit reached."
         if (readOnly && info.shareSummary && info.shareSelection && info.targets.size == 1) {
             progress("Measuring the selected body…")
@@ -131,13 +142,16 @@ internal class CadTurn(
         }
         for (round in 1..rounds) {
             checkCurrent()
-            if (round > 1 && !timeLeft()) {
-                return pause("Job time limit reached. Stopped before another provider call.",round-1)
-            }
-            val more = round < rounds && cutoffs==0
+            // Protects against paying for the same work over and over. It is not a cost limit.
+            if (draft.size > furthest) { furthest = draft.size; idle = 0 }
+            if (agent && failures >= FAILURES) return pause("Stuck: the same step failed $FAILURES times. $lastReason",round-1)
+            if (agent && idle >= NO_PROGRESS) return pause("Stuck: $NO_PROGRESS calls in a row added nothing new.",round-1)
+            idle++
+            val more = round < rounds && cutoffs==0 && lookups < LOOKUPS
             report("ai.round","round=$round stages=${draft.count} steps=${draft.size} stageLimit=${draft.limit} sketchOpen=${draft.inSketch}")
             if (agent) {
-                context.put("stage_limit",draft.limit).put("requests_left_including_this",rounds-round+1)
+                context.put("stage_limit",draft.limit)
+                if (rounds != UNLIMITED) context.put("requests_left_including_this",rounds-round+1)
                 if (draft.count > 0) context.put("draft",draft.forProvider())
             }
             val reply = try { ask(round,more,context) } catch (e: RequestFailure) {
@@ -153,7 +167,8 @@ internal class CadTurn(
                 failures++
                 report("ai.retry","round=$round failures=$failures cutoffs=$cutoffs stageLimit=${draft.limit}")
                 if (cutoffs>=2) return pause("Two replies reached the output limit without progress. Automatic retries stopped. Continue will request one step.",round)
-                if (round==rounds || failures >= 4) return pause(e.display,round)
+                if (round==rounds) return pause(e.display,round)
+                checkpoint()
                 lastReason = e.display
                 progress(if (e.shorter) "Retrying with fewer steps…" else "Retrying a single tool call…")
                 continue
@@ -162,12 +177,13 @@ internal class CadTurn(
             if (readOnly && (reply.edits != null || reply.lookup != null))
                 throw RequestFailure("Read only is on. No changes applied.")
             if (reply.lookup != null) {
+                lookups++
                 if (!more) {
                     // The lookup tool stays advertised so the cached prompt remains valid.
                     failures++
                     lastReason = "Lookup limit reached. No changes applied."
                     context.put("retry",JSONObject().put("message","No lookups are available. Send the next CAD step or ask a question."))
-                    if (round==rounds || failures >= 4) return pause(lastReason,round)
+                    if (round==rounds) return pause(lastReason,round)
                     continue
                 }
                 progress("Checking CAD tools and geometry…")
@@ -181,8 +197,10 @@ internal class CadTurn(
                     context.put("retry",JSONObject().put("message","Invalid lookup. Send commands as an array of IDs."))
                 }
                 checkCurrent()
+                checkpoint()
                 continue
             }
+            lookups = 0
             val edits = reply.edits ?: return TurnResult(reply.answer,null,round,draft.count>0)
             val finish = agent && edits.optString("mode") == "finish"
             if (finish && edits.optJSONArray("steps")?.length()==0 && draft.ready &&
@@ -204,10 +222,12 @@ internal class CadTurn(
                 if (!candidate.staged) return TurnResult(reply.answer,plan,round)
                 cutoffs = 0
                 failures = 0
+                draft.grow()
                 lastReason = "Request limit reached. Continue to inspect or finish the draft."
                 context.remove("retry")
                 // Geometry from the previous version is stale.
                 context.remove("requested_references")
+                checkpoint()
                 progress("${draft.progress} · inspecting geometry…")
                 continue
             }
@@ -236,7 +256,8 @@ internal class CadTurn(
             // Keep correction context on the final attempt too, so Continue knows
             // exactly which stage to repair. Only sanitized text enters chat history.
             context.put("retry",if (finish) JSONObject().put("message",lastReason) else advice)
-            if (round==rounds || failures >= 4) return pause(lastReason,round)
+            checkpoint()
+            if (round==rounds) return pause(lastReason,round)
             progress("Keeping checked work and correcting this stage…")
         }
         return pause(lastReason,rounds)

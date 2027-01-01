@@ -1,12 +1,15 @@
 package com.gluform.app.assistant
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -18,6 +21,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -31,222 +38,308 @@ import com.gluform.app.PickMode
 
 @Composable
 internal fun rememberAssistant(): AssistantController {
-    val app = LocalContext.current.applicationContext
-    val scope = rememberCoroutineScope()
-    val a = remember { AssistantController(app, scope) }
-    LaunchedEffect(Cad.design.uid) { a.designChanged(Cad.design.uid) }
-    DisposableEffect(a) { onDispose { a.dispose() } }
-    BackHandler(a.visible && !a.setup && a.preview == null) { a.visible = false }
+    val context = LocalContext.current
+    // Process-wide on purpose. A paid job must not end with this screen.
+    val a = remember { AssistantController.get(context) }
+    LaunchedEffect(Cad.design) { a.designChanged() }
+    BackHandler(a.visible && !a.setup) { a.visible = false }
     if (a.setup) Settings(a)
-    a.preview?.let { PreviewDialog(a, it) }
     return a
+}
+
+@Composable private fun Note(text: String) = Text(text,fontSize = 13.sp,color = MaterialTheme.colorScheme.onSurfaceVariant)
+@Composable private fun Heading(text: String) = Text(text,fontSize = 16.sp,fontWeight = FontWeight.Bold)
+
+@Composable
+private fun Choice(title: String, detail: String, on: Boolean, tap: () -> Unit) {
+    OutlinedButton(onClick = tap,modifier = Modifier.fillMaxWidth().semantics { stateDescription = if (on) "Selected" else "Not selected" },
+        shape = MaterialTheme.shapes.medium,contentPadding = PaddingValues(12.dp,8.dp),
+        border = BorderStroke(if (on) 2.dp else 1.dp,if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = if (on) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurface)) {
+        Column(Modifier.fillMaxWidth()) {
+            Text(title,fontSize = 15.sp,fontWeight = FontWeight.Bold)
+            Text(detail,fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun Option(title: String, detail: String, on: Boolean, set: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) { Text(title,fontSize = 14.sp); Note(detail) }
+        Switch(on,set)
+    }
+}
+
+/** The one place that starts paid work, so the notification question is never skipped. */
+@Composable
+private fun rememberPaidAction(a: AssistantController): (() -> Unit) -> Unit {
+    val context = LocalContext.current
+    var next by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { next?.invoke(); next = null }
+    return { action ->
+        val granted = Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (granted || a.askedNotifications) action() else {
+            a.askedNotifications = true
+            next = action
+            ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 }
 
 @Composable
 internal fun AssistantPanel(a: AssistantController, modifier: Modifier) {
-    val focus = LocalFocusManager.current
-    val picks = Cad.selection.toList()
-    var photoFor by remember { mutableStateOf<Long?>(null) }
-    val photo = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null && photoFor == Cad.design.uid) a.reference(uri)
-        photoFor = null
-    }
+    val job = a.job
+    val paid = rememberPaidAction(a)
     var exporting by rememberSaveable { mutableStateOf<String?>(null) }
-    val saveDraft = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val name = exporting
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val id = exporting
         exporting = null
-        if (uri != null && name != null) a.exportCopy(name,uri)
+        if (uri != null && id != null) a.exportCopy(id,uri)
     }
-    var confirmDiscard by remember { mutableStateOf(false) }
-    if (confirmDiscard) {
-        val job = a.paused
-        AlertDialog(onDismissRequest = { confirmDiscard = false },
-            title = { Text(if (job) "Discard paused job?" else "Delete the offline copy?") },
-            text = { Text(if (job) "The remaining job and its checked copy will be lost. Your applied design stays unchanged."
-                else "The separate recovery file on this phone will be removed.") },
-            confirmButton = { TextButton(onClick = {
-                confirmDiscard = false
-                if (job) a.discard() else a.forgetCopy()
-            }) { Text(if (job) "Discard" else "Delete") } },
-            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Keep") } })
+    val saveCopy: (Job) -> Unit = { exporting = it.id; export.launch("GLUform-AI-part.sc") }
+    var deleting by remember { mutableStateOf<Job?>(null) }
+    deleting?.let { item ->
+        AlertDialog(onDismissRequest = { deleting = null },title = { Text("Delete this AI work?") },
+            text = { Text("“${item.title}” cost ${item.spend.label()}. Deleting it cannot be undone. Anything already added to a design stays there.") },
+            confirmButton = { TextButton(onClick = { a.delete(item); deleting = null }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Keep") } })
     }
-    val list = rememberLazyListState()
-    val plan = a.pending
-    val service = a.provider
-    val enabled = !a.working && !a.paused && plan == null && !a.settingsBusy
-    Surface(modifier, tonalElevation = 3.dp) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Assistant", fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(service?.let { "${it.uri.host} · ${it.model}" } ?: "Choose a provider",
-                        fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (a.canUndo) TextButton(onClick = a::undo, enabled = a.canUseDesign) { Text("Undo") }
-                TextButton(onClick = { a.clear() }, enabled = enabled) { Text("New chat") }
-                TextButton(onClick = { a.settingsError = ""; a.settingsNote = ""; a.setup = true }, enabled = enabled) { Text("Settings") }
+    Surface(modifier,tonalElevation = 3.dp) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
+                Text(when {
+                    job == null -> "AI assistant"
+                    a.working -> if (job.kind == JobKind.ASK) "Answering" else "Working on your part"
+                    job.state == JobState.PLANNED -> "Plan and price"
+                    a.pending != null && job.state == JobState.READY -> "Ready to review"
+                    a.pending != null -> "Checked steps so far"
+                    job.state == JobState.ANSWERED -> "Answer"
+                    else -> "Paused"
+                },Modifier.weight(1f),fontWeight = FontWeight.Bold,fontSize = 17.sp,maxLines = 1,overflow = TextOverflow.Ellipsis)
+                if (a.canUndo) TextButton(onClick = a::undo) { Text("Undo") }
+                if (job != null && !a.working) TextButton(onClick = a::close) { Text(if (job.state == JobState.ANSWERED) "Done" else "Save for later") }
+                if (!a.working) TextButton(onClick = { a.settingsError = ""; a.settingsNote = ""; a.setup = true }) { Text("Settings") }
             }
             HorizontalDivider()
-            LaunchedEffect(a.entries.size, a.status, plan, picks.size, a.paused, a.working) {
-                if (a.paused || plan != null) focus.clearFocus()
-                list.scrollToItem(a.entries.size)
-            }
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(a.entries.size) { i ->
-                    val e = a.entries[i]
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Surface(Modifier.align(Alignment.End).widthIn(max = 330.dp),
-                            shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
-                            SelectionContainer {
-                                Text(e.question + if (e.usedImage) "\nImage attached" else "",
-                                    Modifier.padding(10.dp), fontSize = 14.sp)
-                            }
-                        }
-                        if (e.answer.isNotBlank()) SelectionContainer { Text(e.answer, fontSize = 14.sp) }
-                        if (e.calls > 1) Text("${e.calls} provider requests", fontSize = 11.sp)
-                        if (e.result.isNotBlank()) Text(e.result, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                    }
-                }
-                item {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (a.paused && !a.working && plan == null) {
-                            Text(a.resumeLabel, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                            if (a.copyFailed) Text("Latest check is in memory only. Could not update the offline file.",fontSize=13.sp)
-                            if (a.retryAvailable) {
-                                Text("Received steps still need a local check. No model call.",fontSize=13.sp)
-                                Button(onClick = { a.retryLocal() }, enabled = a.canRetry) { Text("Retry local check") }
-                            } else if (a.openSketch) {
-                                Text("Close and check the sketch on this phone for offline review.",fontSize=13.sp)
-                                Button(onClick = { a.retryLocal(true) }, enabled = a.canRetry) { Text("Finish sketch locally") }
-                            }
-                            a.previewPlan?.let { partial ->
-                                Text("Review or save checked work without a model call.",fontSize=13.sp)
-                                Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                                    Button(onClick = a::reviewChecked, enabled = a.fresh(partial)) { Text("Review offline") }
-                                    OutlinedButton(onClick = a::inspect, enabled = a.fresh(partial)) { Text("Preview") }
-                                }
-                            }
-                        }
-                        if (!a.working && plan == null) a.offlineCopy?.let { copy ->
-                            Text(if (a.thisDraftCopy) "Offline copy through step ${copy.steps}"
-                                else "Previous AI draft · ${copy.steps} steps · save before starting a new job",fontSize=13.sp)
-                            Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment = Alignment.CenterVertically) {
-                                OutlinedButton(onClick = {
-                                    exporting = copy.file.name
-                                    saveDraft.launch("GLUform-checked-${copy.steps}-steps.sc")
-                                }) { Text("Save .sc copy") }
-                                if (!a.thisDraftCopy && !a.paused) TextButton(onClick = { confirmDiscard = true }) { Text("Delete copy") }
-                            }
-                        }
-                        if (plan != null) {
-                            Text("Review ${plan.descriptions.size} edits · ${plan.stageEnds.size} stages",
-                                fontWeight = FontWeight.Bold)
-                            Text(plan.effect, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                            var details by remember(plan) { mutableStateOf(plan.descriptions.size <= 6) }
-                            if (plan.descriptions.size > 6) TextButton(onClick = { details = !details }) {
-                                Text(if (details) "Hide steps" else "Show all steps and dimensions")
-                            }
-                            if (details) plan.descriptions.forEachIndexed { i, s ->
-                                if (plan.stageEnds.size > 1 && (i == 0 || i in plan.stageEnds))
-                                    Text("Stage ${plan.stageEnds.indexOf(i) + 2}", fontWeight = FontWeight.Bold)
-                                Text("${i + 1}. $s",fontSize=14.sp)
-                            }
-                            if (!a.working && !a.fresh(plan)) Text("Design or selection changed. Decline and send a new request.",
-                                color = MaterialTheme.colorScheme.error)
-                        } else if (service == null) {
-                            Text("Open Settings to choose your model and HTTPS endpoint.")
-                        } else if (!a.paused && a.entries.isEmpty() && !a.working) {
-                            Text("${Cad.book.size} CAD commands · Pick parts in the view or describe what to make.",
-                                fontSize = 13.sp)
-                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for (s in listOf("Drill a centered 3 mm through-hole along Z", "Raise this face 2 mm", "Make a 40 × 30 × 5 mm box", "Subtract body 2 from body 1")) {
-                                    AssistChip(onClick = { a.draft = s }, label = { Text(s) })
-                                }
-                            }
-                        }
-                        if (!a.working) a.designBlocker?.let { Text(it,fontSize=13.sp) }
-                        if (picks.size > CommandBook.PICKS && a.shareSelection) Text("Share up to 32 picks. Clear some or turn off Picks.", fontSize = 13.sp)
-                        if (a.automatic && plan == null && !a.paused && !a.working) Text(
-                            "#1 · Only visible body · ${Cad.scene.bodies.single().name.take(50)}", fontSize = 12.sp)
-                        if (picks.isNotEmpty() && a.shareSelection && plan == null) {
-                            Text(picks.take(CommandBook.PICKS).mapIndexed { i, p -> "#${i + 1} ${p.label}" }.joinToString("   "), fontSize = 12.sp)
-                        }
-                        if (a.status.isNotBlank()) Text(a.status, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
-                    }
-                }
-            }
-            if (a.working) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (plan != null) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (a.canStop) OutlinedButton(onClick = a::stop) { Text("Stop") }
-                    else TextButton(onClick = a::deny, enabled = !a.working) { Text(if (a.partialReview) "Back" else "Decline") }
-                    OutlinedButton(onClick = a::inspect, enabled = a.fresh(plan)) { Text("Preview") }
-                    Button(onClick = a::apply, enabled = a.fresh(plan)) { Text(if (a.partialReview) "Apply ${plan.descriptions.size} steps" else "Apply") }
-                }
-            } else {
-                if (a.paused) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { confirmDiscard = true }, enabled = !a.working) { Text("Discard") }
-                        if (!a.retryAvailable) {
-                            Checkbox(checked = a.resumeAuto, onCheckedChange = { a.resumeAuto = it }, enabled = !a.working)
-                            Text(if (a.resumeAuto) "Auto on · up to ${a.requestBudget} paid calls"
-                                else "Allow up to ${CommandBook.MAX_CALLS} calls instead of 1",fontSize=12.sp)
-                        }
-                    }
-                } else {
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (mode in listOf(PickMode.FACE, PickMode.BODY, PickMode.EDGE, PickMode.AUTO)) {
-                            FilterChip(selected = Cad.pickMode == mode && !Cad.measure, enabled = enabled, onClick = {
-                                focus.clearFocus()
-                                Cad.measure = false
-                                Cad.pickMode = mode
-                            }, label = { Text(mode.title) })
-                        }
-                        TextButton(onClick = { Cad.selection.clear(); Cad.push() }, enabled = enabled && picks.isNotEmpty()) { Text("Clear") }
-                    }
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(a.allowFollowups && !a.readOnly, { a.allowFollowups = !a.allowFollowups },
-                            label = { Text(if (a.requestBudget == 1) "Single request" else "Auto · up to ${a.requestBudget} calls") },
-                            enabled = enabled && !a.readOnly)
-                        FilterChip(a.shareSelection, { a.shareSelection = !a.shareSelection }, label = { Text(if (a.automatic) "Only body" else "Picks (${picks.size})") }, enabled = enabled)
-                        FilterChip(a.readOnly, { a.readOnly = !a.readOnly }, label = { Text("Read only") }, enabled = enabled)
-                        FilterChip(a.shareSummary, { a.shareSummary = !a.shareSummary }, label = { Text("Dimensions") }, enabled = enabled)
-                        FilterChip(a.shareView, { a.shareView = !a.shareView }, label = { Text("View") }, enabled = enabled)
-                        FilterChip(a.hasPhoto, { if (a.hasPhoto) a.reference(null) else {
-                            photoFor = Cad.design.uid
-                            photo.launch("image/*")
-                        } },
-                            label = { Text(if (a.hasPhoto) "Remove photo" else "+ Photo") }, enabled = enabled)
-                        FilterChip(a.historyEnabled, { a.historyEnabled = !a.historyEnabled }, label = { Text("Chat history") }, enabled = enabled)
-                    }
-                }
-                if (!a.retryAvailable || a.working) Row(Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(a.draft, { if (it.length <= 6000) a.draft = it },
-                        enabled = !a.working, modifier = Modifier.weight(1f), maxLines = 3,
-                        placeholder = { Text(if (a.paused) "Optional details" else if (a.readOnly) "Ask about the design" else "Describe a change") })
-                    if (a.canStop) OutlinedButton(onClick = a::stop) { Text("Stop") }
-                    else Button(onClick = { focus.clearFocus(); a.send() }, enabled = a.canSend) {
-                        Text(when {
-                            !a.paused -> "Send"
-                            a.resumeAuto -> "Continue · Auto"
-                            else -> "Continue · 1 paid call"
-                        }, fontSize = 13.sp)
-                    }
-                }
+            when {
+                job != null && a.working -> Running(a,job)
+                job == null -> Request(a,paid,saveCopy) { deleting = it }
+                job.state == JobState.PLANNED -> Approve(a,job,paid) { deleting = job }
+                a.pending != null -> Review(a,job,paid,saveCopy)
+                job.state == JobState.ANSWERED -> Answer(job)
+                else -> Paused(a,job,paid,saveCopy) { deleting = job }
             }
         }
     }
 }
 
 @Composable
+private fun ColumnScope.Body(content: @Composable ColumnScope.() -> Unit) =
+    Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),content = content)
+
+@Composable
+private fun ColumnScope.Request(a: AssistantController, paid: (() -> Unit) -> Unit, saveCopy: (Job) -> Unit, delete: (Job) -> Unit) {
+    val focus = LocalFocusManager.current
+    val picks = Cad.selection.toList()
+    var more by rememberSaveable { mutableStateOf(false) }
+    var past by rememberSaveable { mutableStateOf(false) }
+    var replacing by remember { mutableStateOf<Job?>(null) }
+    val photo = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) a.reference(uri) }
+    replacing?.let { item ->
+        AlertDialog(onDismissRequest = { replacing = null },title = { Text("Open this saved work?") },
+            text = { Text("Your open design has unsaved changes, and this replaces it on screen. Save your design first if you want to keep it.") },
+            confirmButton = { TextButton(onClick = { a.open(item); replacing = null }) { Text("Open anyway") } },
+            dismissButton = { TextButton(onClick = { replacing = null }) { Text("Go back") } })
+    }
+    Body {
+        if (a.status.isNotBlank()) Text(a.status,fontSize = 14.sp,color = MaterialTheme.colorScheme.primary)
+        if (a.provider == null) Text("Open Settings to connect Claude first.",fontSize = 14.sp)
+        val waiting = a.saved.filter { it.state in setOf(JobState.PAUSED,JobState.READY,JobState.PLANNED) }
+        if (waiting.isNotEmpty() && !past) TextButton(onClick = { past = true }) { Text("You have ${waiting.size} unfinished AI " + if (waiting.size == 1) "job" else "jobs") }
+        Text("What do you want to do?",fontSize = 14.sp)
+        Choice("Make something new","Describe a part and its size",a.kind == JobKind.NEW) { a.kind = JobKind.NEW }
+        Choice("Change this part","Tap the part first, then describe the change",a.kind == JobKind.CHANGE) { a.kind = JobKind.CHANGE }
+        Choice("Ask a question","Your design will not change",a.kind == JobKind.ASK) { a.kind = JobKind.ASK }
+        if (a.kind != JobKind.NEW) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(when {
+                    Cad.scene.bodies.isEmpty() -> "There is no part in this design yet."
+                    picks.isNotEmpty() -> "Selected: " + picks.take(4).joinToString(", ") { it.label } + if (picks.size > 4) " and ${picks.size-4} more" else ""
+                    a.automatic -> "Using the only part in your design."
+                    else -> "Nothing selected. Tap a part above."
+                },Modifier.weight(1f),fontSize = 13.sp)
+                if (picks.isNotEmpty()) TextButton(onClick = { Cad.selection.clear(); Cad.push() }) { Text("Unselect") }
+            }
+        }
+        OutlinedTextField(a.draft,{ if (it.length <= 6000) a.draft = it },Modifier.fillMaxWidth().testTag("request"),enabled = !a.working,minLines = 2,maxLines = 6,
+            placeholder = { Text(when (a.kind) {
+                JobKind.NEW -> "Example: a tube 40 mm long, 20 mm wide, with 3 mm walls"
+                JobKind.CHANGE -> "Example: drill a 3 mm hole through the center"
+                JobKind.ASK -> "Example: how thick is this wall?"
+            }) })
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            TextButton(onClick = { if (a.hasPhoto) a.reference(null) else photo.launch("image/*") }) { Text(if (a.hasPhoto) "Remove photo" else "Add photo") }
+            TextButton(onClick = { more = !more }) { Text(if (more) "Fewer options" else "More options") }
+            if (a.saved.isNotEmpty()) TextButton(onClick = { past = !past }) { Text("Saved AI work (${a.saved.size})") }
+        }
+        if (more) {
+            Text("When you tap the model, select:",fontSize = 14.sp)
+            Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for ((mode,label) in listOf(PickMode.AUTO to "Best guess",PickMode.BODY to "Whole part",PickMode.FACE to "One side",PickMode.EDGE to "One edge"))
+                    FilterChip(Cad.pickMode == mode && !Cad.measure,{ focus.clearFocus(); Cad.measure = false; Cad.pickMode = mode },label = { Text(label) })
+            }
+            Option("Plan bigger parts first","Claude writes a short plan, so the price is more accurate. One small paid call.",a.planFirst) { a.planFirst = it }
+            Option("Let Claude measure your parts","Shares the size and shape of what you selected. Usually needed.",a.shareSelection) { a.shareSelection = it }
+            Option("Share the whole design's sizes","Overall size and recent steps.",a.shareSummary) { a.shareSummary = it }
+            Option("Send a picture of the screen","Only the 3D view, for this request.",a.shareView) { a.shareView = it }
+            Option("Remember recent requests","Includes your last few questions and results.",a.historyEnabled) { a.historyEnabled = it }
+        }
+        if (past) for (item in a.saved) {
+            HorizontalDivider()
+            Text(item.title,fontSize = 14.sp,fontWeight = FontWeight.Bold)
+            Note(when (item.state) {
+                JobState.READY -> "Ready to add"
+                JobState.APPLIED -> "Added to a design"
+                JobState.ANSWERED -> "Answered"
+                JobState.PLANNED -> "Waiting for your OK"
+                else -> "Paused after ${item.steps} steps"
+            } + " · ${item.spend.label()} · ${DateUtils.getRelativeTimeSpanString(item.created)}")
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton(onClick = { if (item.state != JobState.ANSWERED && a.replacesWork(item)) replacing = item else a.open(item) }) { Text("Open") }
+                if (a.copyOf(item) != null) TextButton(onClick = { saveCopy(item) }) { Text("Save as .sc") }
+                TextButton(onClick = { delete(item) }) { Text("Delete") }
+            }
+        }
+    }
+    a.blocker?.let { Note(it) }
+    Button(onClick = { focus.clearFocus(); if (a.kind == JobKind.ASK || a.needsPlan) paid { a.begin() } else a.begin() },enabled = a.canStart,
+        modifier = Modifier.fillMaxWidth().testTag("start")) {
+        Text(if (a.kind == JobKind.ASK) "Ask" else if (a.needsPlan) "See plan and price" else "See price")
+    }
+    Note(when {
+        a.kind == JobKind.ASK -> a.askEstimate.label()
+        a.needsPlan -> "Writing the plan: ${a.planEstimate.label().replaceFirstChar { it.lowercase() }}. Nothing is built until you say so."
+        else -> "Free. Nothing is sent until you say so."
+    })
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun Reply(a: AssistantController, hint: String) =
+    OutlinedTextField(a.reply,{ if (it.length <= 3000) a.reply = it },Modifier.fillMaxWidth().testTag("reply"),minLines = 1,maxLines = 4,placeholder = { Text(hint) })
+
+@Composable
+private fun ColumnScope.Approve(a: AssistantController, job: Job, paid: (() -> Unit) -> Unit, delete: () -> Unit) {
+    a.revision
+    val focus = LocalFocusManager.current
+    Body {
+        Text(job.question,fontSize = 14.sp)
+        if (job.plan.isNotBlank()) { Heading("The plan"); SelectionContainer { Text(job.plan,fontSize = 14.sp) } }
+        Heading("The price")
+        Text(job.estimate?.label().orEmpty(),fontSize = 16.sp)
+        Note((if ((job.estimate?.basedOn ?: 0) > 0) "Based on your last ${job.estimate?.basedOn} jobs. " else "An early guess. It gets better as you finish jobs. ") +
+            "It may go over. You can stop at any time and keep the finished steps." + if (job.spend.calls > 0) " Spent so far: ${job.spend.label()}." else "")
+        if (!a.attached) Note("The design changed after this was made. Open it again from Saved AI work.")
+        Reply(a,"Anything to change? This is free.")
+    }
+    Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = delete) { Text("Delete") }
+        Button(onClick = { focus.clearFocus(); paid { a.proceed() } },enabled = a.attached && a.blocker == null,modifier = Modifier.weight(1f).testTag("approve")) { Text("Start building") }
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun Progress(job: Job) {
+    job.draft.notes.forEach { note -> Text("✓ " + note.substringBefore('.').ifBlank { "Step checked" }.take(90),fontSize = 14.sp) }
+}
+
+@Composable
+private fun ColumnScope.Running(a: AssistantController, job: Job) {
+    a.revision
+    LinearProgressIndicator(Modifier.fillMaxWidth())
+    Body {
+        Text(a.status,fontSize = 14.sp,color = MaterialTheme.colorScheme.primary)
+        if (job.kind != JobKind.ASK) Progress(job)
+        Heading(job.spend.label() + " so far")
+        if (job.state != JobState.PLANNING) job.estimate?.let { Note("Estimate: ${it.label().replaceFirstChar { c -> c.lowercase() }}") }
+        val over = job.estimate?.high?.let { job.spend.priced && job.spend.cost > it } == true
+        if (over) Text("This is over the estimate. It will keep going unless you stop it.",fontSize = 14.sp)
+        Note("You can use other apps. GLUform keeps working and will notify you.")
+    }
+    OutlinedButton(onClick = a::stop,enabled = !a.stopping,modifier = Modifier.fillMaxWidth().testTag("stop")) { Text(if (a.stopping) "Stopping…" else "Stop and keep work") }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun ColumnScope.Review(a: AssistantController, job: Job, paid: (() -> Unit) -> Unit, saveCopy: (Job) -> Unit) {
+    a.revision
+    val plan = a.pending ?: return
+    val focus = LocalFocusManager.current
+    var details by rememberSaveable { mutableStateOf(false) }
+    Body {
+        if (a.status.isNotBlank()) Text(a.status,fontSize = 14.sp,color = MaterialTheme.colorScheme.primary)
+        if (job.message.isNotBlank()) SelectionContainer { Text(job.message,fontSize = 14.sp) }
+        Text("Cost: ${job.spend.label()}",fontSize = 14.sp)
+        job.estimate?.let { Note("Estimate was ${it.label().replaceFirstChar { c -> c.lowercase() }}") }
+        Note("The view above shows a preview. Drag to turn it and pinch to zoom.")
+        if (!a.attached) Text("Your design changed, so this can't be added to it. Open it again from Saved AI work, or save it as its own .sc file.",fontSize = 14.sp)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            TextButton(onClick = { details = !details }) { Text(if (details) "Hide steps" else "Show all ${plan.descriptions.size} steps") }
+            if (a.copyOf(job) != null) TextButton(onClick = { saveCopy(job) }) { Text("Save as .sc") }
+            if (Cad.ghost == null) TextButton(onClick = a::review) { Text("Show preview") }
+        }
+        if (details) plan.descriptions.forEachIndexed { i,s -> Text("${i+1}. $s",fontSize = 13.sp) }
+        Reply(a,"Want something different? Describe it here.")
+    }
+    Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (a.reply.isNotBlank()) Button(onClick = { focus.clearFocus(); paid { a.proceed() } },enabled = a.fresh(plan),modifier = Modifier.weight(1f)) { Text("Ask Claude to change it · paid") }
+        else {
+            if (job.state != JobState.READY) OutlinedButton(onClick = a::back) { Text("Back") }
+            Button(onClick = a::apply,enabled = a.fresh(plan),modifier = Modifier.weight(1f).testTag("apply")) { Text("Add to my design") }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun ColumnScope.Paused(a: AssistantController, job: Job, paid: (() -> Unit) -> Unit, saveCopy: (Job) -> Unit, delete: () -> Unit) {
+    a.revision
+    val focus = LocalFocusManager.current
+    Body {
+        SelectionContainer { Text(job.message.ifBlank { a.status },fontSize = 14.sp) }
+        Progress(job)
+        Text("Cost so far: ${job.spend.label()}",fontSize = 14.sp)
+        job.estimate?.let { Note("Estimate: ${it.label().replaceFirstChar { c -> c.lowercase() }}") }
+        if (!a.attached) Text("Your design changed after this started. Open it again from Saved AI work.",fontSize = 14.sp)
+        Reply(a,"Add a detail or answer Claude (optional)")
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            if (job.steps > 0) TextButton(onClick = a::useChecked,enabled = a.attached) { Text("Use what's done · free") }
+            if (a.copyOf(job) != null) TextButton(onClick = { saveCopy(job) }) { Text("Save as .sc") }
+            TextButton(onClick = delete) { Text("Delete") }
+        }
+    }
+    Button(onClick = { focus.clearFocus(); paid { a.proceed() } },enabled = a.attached && a.blocker == null && a.provider != null,
+        modifier = Modifier.fillMaxWidth().testTag("continue")) { Text("Continue · paid") }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun ColumnScope.Answer(job: Job) = Body {
+    Text(job.question,fontSize = 14.sp,fontWeight = FontWeight.Bold)
+    SelectionContainer { Text(job.message,fontSize = 15.sp) }
+    Note("Cost: ${job.spend.label()}")
+}
+
+@Composable
 private fun Settings(a: AssistantController) {
     val previous = a.provider
-    var format by remember { mutableStateOf(previous?.format ?: Protocol.CHAT) }
+    var format by remember { mutableStateOf(previous?.format ?: Protocol.MESSAGES) }
     var endpoint by remember { mutableStateOf(previous?.endpoint ?: format.example) }
-    var model by remember { mutableStateOf(previous?.model.orEmpty()) }
+    var model by remember { mutableStateOf(previous?.model ?: "claude-sonnet-5-6") }
     var secret by remember { mutableStateOf(previous?.secret.orEmpty()) }
     var outputLimit by remember { mutableStateOf(previous?.outputLimit ?: Provider.DEFAULT_OUTPUT) }
     var keep by remember { mutableStateOf(a.remembered) }
@@ -292,9 +385,14 @@ private fun Settings(a: AssistantController) {
                     Checkbox(keep, { keep = it }, enabled = !a.settingsBusy)
                     Text("Remember on this device", fontSize = 14.sp)
                 }
-                Text("Send shares your prompt, up to six prior exchanges when enabled, and checked attachments. Picks share geometry and approximate dimensions. View shares the 3D canvas. Original CAD files stay on the phone. Only Apply changes the design.", fontSize = 13.sp)
-                Text("With Picks on, a single visible body is shared automatically when nothing is picked. The model can request measurements and face or edge geometry for shared parts. Turn off Picks to withhold them.", fontSize = 12.sp)
-                Text("Auto checks a temporary model in stages. Each Send or Continue can make up to ${CommandBook.MAX_CALLS} billable requests, including retries and repeated attachments. With Picks on, measurements of new and picked parts can be shared. Tap Auto for a single request. New chat discards drafts.", fontSize = 12.sp)
+                Text("What gets sent: your words, and the size and shape of the parts you select. Your design file stays on this phone. Nothing is added to your design until you approve it.",fontSize = 13.sp)
+                a.month?.let { month ->
+                    Text("What you have spent",fontWeight = FontWeight.Bold,fontSize = 14.sp)
+                    Text("This month: ${month.label()}\nAll time: ${a.allTime?.label()}",fontSize = 14.sp)
+                    val links = LocalUriHandler.current
+                    Text("Worked out from Anthropic's prices on ${Prices.CHECKED}, for calls made in this app only. Interrupted calls are estimated.",fontSize = 12.sp)
+                    TextButton(onClick = { links.openUri("https://platform.claude.com/") }) { Text("See the exact bill in Claude Console") }
+                }
                 if (a.settingsError.isNotBlank()) Text(a.settingsError, color = MaterialTheme.colorScheme.error)
                 if (a.settingsNote.isNotBlank()) Text(a.settingsNote, fontSize = 13.sp)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

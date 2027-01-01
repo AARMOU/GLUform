@@ -136,7 +136,7 @@ class AgentTest {
                 assertEquals("assistant.stage",cmd)
                 checked(data)
             },{})
-            val paused=agent.run(state,draft) { round,_,_ ->
+            val paused=agent.run(state,draft,12) { round,_,_ ->
                 messages(tool(stage(*Array(5) { i -> block.replace("\"x\":0","\"x\":${round*100+i}") })))
             }
             assertTrue(paused.paused)

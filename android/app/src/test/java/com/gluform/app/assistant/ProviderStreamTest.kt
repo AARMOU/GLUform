@@ -83,7 +83,7 @@ class ProviderStreamTest {
             s.event(stop("tool_use"))
             s.event(end)
         }.use { host ->
-            val reply = ModelCall({ a,b -> log.add("$a $b") },{ synchronized(notes) { notes.add(it) } },1000,15000) { host.open() }
+            val reply = ModelCall({ a,b -> log.add("$a $b") },{ synchronized(notes) { notes.add(it) } },idleMs=1000,totalMs=15000) { host.open() }
                 .send(provider(),ask(),false)
             assertEquals("Ø é",reply.edits!!.getString("note"))
             assertEquals("box",reply.edits!!.getJSONArray("steps").getJSONObject(0).getString("op"))
@@ -101,6 +101,7 @@ class ProviderStreamTest {
             val e = failed(host,idle=500,log=log)
             assertTrue(e.display.startsWith("Provider timed out"))
             assertNull(e.repair)
+            assertEquals(RequestFailure.Kind.DROPPED,e.kind)
             assertEquals(1,host.hits.get())
             assertTrue(log.last().contains("state=timeout"))
         }
@@ -189,6 +190,26 @@ class ProviderStreamTest {
             assertTrue(failed(it,p=provider(Protocol.RESPONSES)).display.contains("broke"))
         }
         Host { s -> s.stream(); s.event("""{"unexpected":[1]""") }.use { assertTrue(failed(it).display.contains("could not read")) }
+    }
+
+    @Test(timeout=20000) fun everyBillableAttemptIsCountedExactlyOnce() {
+        fun counted(serve: (Socket) -> Unit): List<Usage> {
+            val seen = mutableListOf<Usage>()
+            Host(serve).use { host -> runCatching { ModelCall(used={ seen.add(it) },idleMs=700,totalMs=8000) { host.open() }.send(provider(),ask(),false) } }
+            return seen
+        }
+        assertEquals(listOf(Usage(25,4000,0,90)),counted { s -> s.stream(); s.event(start); s.event(stop("end_turn")); s.event(end) })
+        val cut = counted { s -> s.stream(); s.event(start); s.event(toolStart); s.event(part("x".repeat(400))) }.single()
+        assertEquals(Usage(25,4000,0,100,false),cut)
+        // The request arrived but nothing came back. It may still be billed.
+        assertFalse(counted { Thread.sleep(1500) }.single().exact)
+        assertEquals(emptyList<Usage>(),counted { it.json("401 Unauthorized","{}") })
+        val seen = mutableListOf<Usage>()
+        val e = assertThrows(RequestFailure::class.java) {
+            ModelCall(used={ seen.add(it) }) { URL("http://127.0.0.1:1/x").openConnection() as HttpURLConnection }.send(provider(),ask(),false)
+        }
+        assertEquals(RequestFailure.Kind.UNSENT,e.kind)
+        assertTrue(seen.isEmpty())
     }
 
     @Test(timeout=20000) fun stopEndsAStreamInProgress() {
