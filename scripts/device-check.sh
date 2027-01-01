@@ -23,4 +23,9 @@ for shape in unfolded:1856x2160 cover:968x2376; do
   adb shell rm -rf "/sdcard/Android/data/$app/files/checks"
 done
 adb logcat -d -v time | grep -E 'gluform|AndroidRuntime|DEBUG|ActivityManager.*(ANR|Kill)' | tail -400 > device-results/logcat.txt
+# The screens are also in the log, so a reviewer without artifact access can see them.
+for f in device-results/*/*.jpg; do
+  echo "PICTURE $f"
+  base64 -w 3000 "$f" | sed 's/^/PIC:/'
+done
 exit $failed

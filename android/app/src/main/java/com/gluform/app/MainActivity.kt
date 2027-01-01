@@ -6,7 +6,9 @@ import android.os.Bundle
 import android.content.res.Configuration
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import com.gluform.app.ui.App
 import com.gluform.app.ui.FileOps
@@ -28,6 +30,9 @@ class MainActivity : ComponentActivity(), FileOps {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        // The same window behavior on every Android version. Otherwise older versions shrink the
+        // whole window for the keyboard, and the layout can't tell that apart from a short screen.
+        enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         Diagnostics.init(this)
         Diagnostics.event("activity.create", "savedState=" + (b != null) + " initial=" + !started + " display=" + resources.displayMetrics.widthPixels + "x" + resources.displayMetrics.heightPixels)
         pending = PickerJob.unpack(b?.getStringArrayList("picker"))

@@ -3,6 +3,7 @@ package com.gluform.app
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.view.WindowInsets
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasTestTag
@@ -95,7 +96,13 @@ class DeviceCheck {
     private fun shot(name: String) {
         ui.waitForIdle()
         val dir = File(app.getExternalFilesDir(null),"checks").apply { mkdirs() }
-        device.takeScreenshot(File(dir,"$name.png"))
+        picture(File(dir,"$name.jpg"))
+    }
+    private fun picture(to: File) {
+        val full = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return
+        val soft = full.copy(Bitmap.Config.ARGB_8888,false)
+        val small = Bitmap.createScaledBitmap(soft,520,520*soft.height/soft.width,true)
+        to.outputStream().use { small.compress(Bitmap.CompressFormat.JPEG,55,it) }
     }
     private fun keyboard(): Boolean {
         var open = false
@@ -153,7 +160,7 @@ class DeviceCheck {
         until("the service to end",10) { !device.executeShellCommand("dumpsys activity services ${app.packageName}").contains("isForeground=true") }
         device.openNotification()
         Thread.sleep(1500)
-        device.takeScreenshot(File(File(app.getExternalFilesDir(null),"checks"),"5-notification.png"))
+        picture(File(File(app.getExternalFilesDir(null),"checks"),"5-notification.jpg"))
         device.pressBack()
 
         app.startActivity(Intent(app,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
